@@ -39,6 +39,8 @@ struct Chip {
     bool bktimer_v2;            /* timer 3-5 interrupt status layout (timer v1) */
     bool rtthread_console;      /* hold console input until RT-Thread's msh /> */
     bool usb_plug_wake;         /* SCTRL_USB_PLUG_WAKEUP reports 5V present */
+    bool timer0_2_periods;      /* timer v1 whose 26 MHz group (Timers 0-2) counts to
+                                 * its programmed periods */
 
     int app_only_cpu() const
     {
@@ -57,6 +59,8 @@ struct Chip {
     bool is_saradc_v3() const { return saradc && saradc[0] == 'v' && saradc[1] == '3'; }
     bool is_timer_v1() const { return !is_timer_v2(); }
     bool is_timer_v2() const { return timer && timer[0] == 'v' && timer[1] == '2'; }
+    /* Whether timer `idx` (0-5) fires at its programmed period. */
+    bool timer_counts(int idx) const { return is_timer_v2() || (timer0_2_periods && idx < 3); }
 };
 
 const Chip &default_chip();

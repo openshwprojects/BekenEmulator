@@ -164,6 +164,22 @@ static bool test_next_timer_due_bounds_idle_skipping()
     return true;
 }
 
+/* The BK7238's 26 MHz group (Timers 0-2) fires at its programmed period,
+ * as LibreTiny's FreeRTOS tick needs; Timer 3 keeps the fixed tick
+ * (test_other_chips_keep_the_fixed_tick). */
+static bool test_bk7238_timer0_follows_its_period()
+{
+    BekenEmulator *emu = make_emu("BK7238");
+    wr(*emu, BANK0_COUNTER, 26000);
+    wr(*emu, BANK0_CTL, 0x1);
+    step(*emu, SECOND / 1000 - 1);
+    PT_CHECK((ctl_of(*emu, 0) & STATUS0) == 0, "BK7238: Timer 0 not fired before its period");
+    step(*emu, 1);
+    PT_CHECK((ctl_of(*emu, 0) & STATUS0) != 0, "BK7238: Timer 0 fired at its period");
+    delete emu;
+    return true;
+}
+
 static bool test_other_chips_keep_the_fixed_tick()
 {
     const char *names[3] = {"BK7231", "BK7231N", "BK7238"};
@@ -195,6 +211,7 @@ int timers_tests()
         {"test_missed_periods_coalesce_into_one_tick", test_missed_periods_coalesce_into_one_tick},
         {"test_acknowledged_status_drops_the_interrupt", test_acknowledged_status_drops_the_interrupt},
         {"test_next_timer_due_bounds_idle_skipping", test_next_timer_due_bounds_idle_skipping},
+        {"test_bk7238_timer0_follows_its_period", test_bk7238_timer0_follows_its_period},
         {"test_other_chips_keep_the_fixed_tick", test_other_chips_keep_the_fixed_tick},
     };
     int n = (int)(sizeof(tests) / sizeof(tests[0]));

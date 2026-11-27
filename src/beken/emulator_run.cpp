@@ -367,7 +367,7 @@ void BekenEmulator::pacing_inner()
     else
         state.pending_irqs &= ~(1u << 9);
 
-    if (chip->is_timer_v2())
+    if (chip->is_timer_v2() || chip->timer0_2_periods)
         tick_hw_timers(state);
     if ((state.timer0_2_ctl & (0x7u << 7)) || (state.timer3_5_ctl & (0x7u << 7)))
         state.pending_irqs |= (1u << 8);

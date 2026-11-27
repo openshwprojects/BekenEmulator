@@ -745,7 +745,7 @@ void BekenEmulator::mmio_write_regs(u32 address, int size, u32 value)
         state.timer3_5_ctl &= ~w1c;
         timer_enable_changed(state, 1, old_enable, state.timer3_5_ctl);
     }
-    if (chip->is_timer_v2()) {
+    if (chip->is_timer_v2() || chip->timer0_2_periods) {
         if (0x00802A00 <= address && address < 0x00802A0C)
             state.hw_timer_counter[(address - 0x00802A00) / 4] = value;
         else if (0x00802A40 <= address && address < 0x00802A4C)
@@ -1074,11 +1074,11 @@ u64 BekenEmulator::timer_period(const SimState &s, int idx) const
 
 void BekenEmulator::timer_enable_changed(SimState &s, int bank, u32 old_enable, u32 new_ctl)
 {
-    if (!chip->is_timer_v2())
-        return;
     u32 enable = new_ctl & 0x7;
     for (int n = 0; n < 3; n++) {
         int idx = 3 * bank + n;
+        if (!chip->timer_counts(idx))
+            continue;
         if (enable & (1u << n)) {
             if (!(old_enable & (1u << n)))
                 s.hw_timer_due[idx] = s.insn_count + timer_period(s, idx);
