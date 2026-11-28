@@ -1077,7 +1077,24 @@ u64 BekenEmulator::timer_period(const SimState &s, int idx) const
     u64 divider = ((ctl >> 3) & 0xF) + 1;
     u64 source_hz = bank ? 32000ULL : 26000000ULL;
     u64 p = (u64)s.hw_timer_counter[idx] * divider * TIMER_INSNS_PER_SEC / source_hz;
+    /* The 32 kHz group of a timer v1 chip counts in slow ticks, the ticks
+     * Timer 3's fixed tick is raised on: a period shorter than one is one,
+     * its status raised in the interrupt Timer 3's takes. At its own 1 ms, Sonoff's S61 firmware's
+     * bk_timer thread (Timer 5) took a fifth of this emulator's CPU, which
+     * runs the chip's code about ten times slower than the chip does, and
+     * its TLS handshake ran past the 20 s its cloud connection allows. */
+    if (chip->timer_on_slow_tick(idx)) {
+        p = (p + SLOW_TICK_INSNS - 1) / SLOW_TICK_INSNS * SLOW_TICK_INSNS;
+        return p < SLOW_TICK_INSNS ? SLOW_TICK_INSNS : p;
+    }
     return p < 1 ? 1 : p;
+}
+
+/* When timer `idx`, enabled now, is first due: a period on, or for one
+ * counted in slow ticks, a period after the last slow tick. */
+static u64 first_due(const SimState &s, u64 period, bool on_slow_tick)
+{
+    return (on_slow_tick ? s.last_slow : s.insn_count) + period;
 }
 
 void BekenEmulator::timer_enable_changed(SimState &s, int bank, u32 old_enable, u32 new_ctl)
@@ -1089,7 +1106,7 @@ void BekenEmulator::timer_enable_changed(SimState &s, int bank, u32 old_enable, 
             continue;
         if (enable & (1u << n)) {
             if (!(old_enable & (1u << n)))
-                s.hw_timer_due[idx] = s.insn_count + timer_period(s, idx);
+                s.hw_timer_due[idx] = first_due(s, timer_period(s, idx), chip->timer_on_slow_tick(idx));
         } else {
             s.hw_timer_due[idx] = 0;
         }
@@ -1109,6 +1126,12 @@ void BekenEmulator::tick_hw_timers(SimState &s)
         else
             s.timer3_5_ctl |= status;
         u64 period = timer_period(s, idx);
+        if (chip->timer_on_slow_tick(idx)) {
+            /* Missed periods coalesce, the next counted from the slow tick
+             * this one was raised with, so it is raised with a later one. */
+            s.hw_timer_due[idx] = s.last_slow + period;
+            continue;
+        }
         s.hw_timer_due[idx] = (due + period > now) ? (due + period) : (now + period);
     }
 }
