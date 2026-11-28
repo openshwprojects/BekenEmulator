@@ -905,7 +905,15 @@ void BekenEmulator::mmio_write_regs(u32 address, int size, u32 value)
                 ScopedLock lk(adc_lock_);
                 custom_ch = adc_inputs.count(ch) != 0;
             }
-            if (ch < 7 || custom_ch) {
+            /* The BK7238's temperature sensor (channel 7, the SDK's
+             * ADC_TEMP_SENSER_CHANNEL) converts as an external channel does.
+             * Left unanswered, temp_single_get_current_temperature waited out
+             * its semaphore three times, 3 s, and OpenBeken, which calls it
+             * from its 1 s FreeRTOS software timer, kept the timer task in
+             * that callback: the 25 ms quick tick that reads its buttons never
+             * ran again. */
+            const bool temperature = ch == 7 && strcmp(chip->name, "BK7238") == 0;
+            if (ch < 7 || custom_ch || temperature) {
                 if (state.saradc_pending == 0)
                     state.saradc_pending = 32;
             }
