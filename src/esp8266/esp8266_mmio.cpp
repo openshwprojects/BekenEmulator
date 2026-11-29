@@ -249,7 +249,7 @@ unsigned rf_detector_power(std::map<u32,u32> &regs,u32 tone)
     return amplitude*amplitude*4/loss;
 }
 
-bool sar_start(std::map<u32,u32> &regs,u32 value,u64 now,std::string &error)
+bool sar_start(std::map<u32,u32> &regs,u32 value,u64 now,std::string &error,unsigned external_sample)
 {
     const u32 old=sar_control(regs,now),control=value&~0x07000000u;
     if((control&2) && !(old&2)) {
@@ -263,7 +263,12 @@ bool sar_start(std::map<u32,u32> &regs,u32 value,u64 now,std::string &error)
              * subrange offset/slope that read_sar_dout compensates. */
             for(unsigned i=0;i<8;++i)corrected[i]=(3300u*512+500)/1000;
         } else if(external_power && route==0x00200000u && !(regs[0xfe08096bu]&0x80)) {
-            for(unsigned i=0;i<8;++i)corrected[i]=0; // Default board ties TOUT low.
+            /* The SDK averages corrected 11-bit samples into a 10-bit TOUT
+             * result. Unconfigured inputs retain the board's grounded TOUT. */
+            /* test_tout rounds (sum+8)>>4. A code just below the target
+             * midpoint avoids the SAR correction's missing odd subrange
+             * code rounding an input such as127 up to128. */
+            for(unsigned i=0;i<8;++i)corrected[i]=external_sample?external_sample*2-1:0;
         } else if(!external_power && !route &&
                   ((regs[0x600005b8u]|regs[0x600005bcu]|regs[0x600005c4u])&0x40000u)) {
             /* ram_get_fm_sar_dout subtracts the reference slots6/7 from
@@ -485,8 +490,26 @@ bool analog_control_reset(unsigned host,u32 reg,u32 &value)
  * set/clear bit-0 pulse (also identified by esp-open-rtos sar_regs.h).
  * Analog measurements below have explicit input, trigger and completion
  * behavior; unsupported modes remain visible faults. */
+void EspMachine::update_hspi_interrupt()
+{
+    const bool active=hspi_.interrupt();
+    u32 &status=registers_[0x3ff00020];
+    status=(status&~128u)|(active?128u:0);
+    cpu_.set_irq(2,active);
+}
+
 bool EspMachine::esp8266_mmio_read(u32 address,u32 &value)
 {
+    if(address>=0x60000100 && address<0x60000200) {
+        const bool result=hspi_.read(address&255,esp32_apb_ticks(),value);
+        update_hspi_interrupt();
+        if(!result && hspi_.error())return fault(hspi_.error(),address);
+        return result;
+    }
+    if(address==0x3ff00020) {
+        hspi_.advance_if_due(esp32_apb_ticks());update_hspi_interrupt();
+        value=register_value(address);return true;
+    }
     if(wifi_dma_.read(registers_,address,value))return true;
     if(esp8266_mac_timers::handles(address)) {
         const bool ok=esp8266_mac_timers::read(registers_,address,esp32_apb_ticks(),value);
@@ -543,7 +566,8 @@ bool EspMachine::esp8266_mmio_read(u32 address,u32 &value)
         /* SDK ant_switch_init programs the antenna select enable, GPIO
          * selection and RX/TX switch patterns here. No RF samples or
          * calibration-ready flags are part of these configuration words.
-         * 0x9a2c bit19 enables digital receive (start_dig_rx/stop_dig_rx). */
+         * stop_dig_rx saves9a2c and clears bit19; start_dig_rx restores
+         * its previous value. Zero is a valid normal receive setting. */
         value=registers_[address];return true;
     case 0x6000036cu:value=registers_[address];return true;
     case 0x60000370u:
@@ -640,6 +664,14 @@ bool EspMachine::esp8266_mmio_read(u32 address,u32 &value)
 bool EspMachine::esp8266_mmio_write(u32 address,u32 value)
 {
     esp8266_timer_check_ticks_=0;
+    if(address>=0x60000100 && address<0x60000200) {
+        if(address==0x60000100 && value && (register_value(0x3ff00028)&0xc2))
+            return fault("ESP8266 HSPI shared/overlap pin routing is not implemented",address);
+        const bool result=hspi_.write(address&255,esp32_apb_ticks(),value);
+        update_hspi_interrupt();
+        if(!result && hspi_.error())return fault(hspi_.error(),address);
+        return result;
+    }
     if(Esp8266WifiDma::handles(address)) {
         const u32 old=address==0x3ff20004?register_value(address):0;
         const Esp8266WifiDma::Result result=wifi_dma_.write(registers_,address,value,esp32_apb_ticks(),&diagnostic_);
@@ -684,7 +716,7 @@ bool EspMachine::esp8266_mmio_write(u32 address,u32 value)
     esp_spi::Result spi=esp_spi::write(chip_,registers_,flash_,address,value,&diagnostic_);
     if(spi!=esp_spi::UNHANDLED) return spi==esp_spi::OK;
     if(address==DC_COMMAND)return dc_measurement_write(registers_,value,elapsed_us(),diagnostic_);
-    if(address==SAR_CONTROL)return sar_start(registers_,value,elapsed_us(),diagnostic_);
+    if(address==SAR_CONTROL)return sar_start(registers_,value,elapsed_us(),diagnostic_,adc_.tout());
     if(address==IQ_CONTROL)return iq_start(registers_,value,elapsed_us(),diagnostic_);
     if(address==NF_CONTROL) {noise_start(registers_,value,elapsed_us());return true;}
     if(address==NF_RESULT) {

@@ -47,6 +47,11 @@ bool decode(esp::Chip chip,u32 address,u32 &base)
     if(chip==esp::CHIP_ESP32 && (address==0x3ff643fc || address==0x3ff653fc)) {
         base=address-0x3fc;return true;
     }
+    if(chip==esp::CHIP_ESP8266) {
+        // SPI1/HSPI is an independent external bus, never the onboard NOR.
+        base=0x60000200;
+        return address>=base && address<base+0x100 && !(address&3);
+    }
     const u32 first=chip==esp::CHIP_ESP32?0x3ff42000:0x60000100;
     const u32 second=chip==esp::CHIP_ESP32?0x3ff43000:0x60000200;
     if (chip!=esp::CHIP_ESP32 && chip!=esp::CHIP_ESP8266) return false;

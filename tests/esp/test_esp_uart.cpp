@@ -158,13 +158,46 @@ bool machine_timeout_wait() {
     }
     return true;
 }
+
+bool machine_timeout_busy() {
+    // An executing CPU must see timeouts on every UART, including UART2.
+    // A disabled timeout must become live when configured after RX arrives.
+    const esp::Chip chips[]={esp::CHIP_ESP8266,esp::CHIP_ESP32};
+    const u32 bases[][3]={{0x60000000,0x60000f00,0},{0x3ff40000,0x3ff50000,0x3ff6e000}};
+    for(unsigned c=0;c<2;++c)for(unsigned index=0;index<(c?3u:2u);++index) {
+        EspMachine m(chips[c]);const u32 b=bases[c][index],pc=c?0x40080000:0x40100000;
+        const u32 irq=c?8u:32u,duration=c?80u:100u;
+        CHECK(m.write(pc,4,0x00a022)); // MOVI a2,0; keep CPU interrupt service masked
+        if(c)CHECK(m.write(0x3ff00104+(34+index)*4,4,3));
+        CHECK(m.write(b+0x14,4,0) && m.write(b+0x24,4,0x81006060));
+        CHECK(m.write(b+0xc,4,0x100));
+        m.receive_uart(index,"x");
+        m.cpu().set_pc(pc);CHECK(m.step()==XTENSA_OK);
+        CHECK(!(m.cpu().special(XT_SR_INTERRUPT)&irq));
+        CHECK(m.write(b+0x14,4,10));
+        for(unsigned step=1;step<duration;++step) {
+            m.cpu().set_pc(pc);CHECK(m.step()==XTENSA_OK);
+        }
+        CHECK(!(m.cpu().special(XT_SR_INTERRUPT)&irq));
+        m.cpu().set_pc(pc);CHECK(m.step()==XTENSA_OK);
+        CHECK(m.cpu().special(XT_SR_INTERRUPT)&irq);
+        m.cpu().set_pc(pc);CHECK(m.step()==XTENSA_OK);
+        CHECK(m.cpu().special(XT_SR_INTERRUPT)&irq); // sticky after the timer disarms
+        u32 value;
+        CHECK(m.read(b,4,value,false) && value=='x');
+        CHECK(m.write(b+0x10,4,0x100));
+        m.cpu().set_pc(pc);CHECK(m.step()==XTENSA_OK);
+        CHECK(!(m.cpu().special(XT_SR_INTERRUPT)&irq));
+    }
+    return true;
+}
 #endif
 }
 int esp_uart_tests() {
     checks=0;
     if(!fifo_and_interrupts() || !receive_timeout() || !chip_variants_and_fractional_clock()) return -1;
 #ifndef ESP_UART_TEST_MAIN
-    if(!machine_fifo_byte_access() || !machine_uart_routing() || !machine_timeout_wait())return -1;
+    if(!machine_fifo_byte_access() || !machine_uart_routing() || !machine_timeout_wait() || !machine_timeout_busy())return -1;
 #endif
     printf("All ESP UART tests passed (%d checks).\n",checks);
     return checks;

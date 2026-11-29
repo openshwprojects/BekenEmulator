@@ -1,5 +1,6 @@
 #include "rom_image.h"
 #include "esp/esp_machine.h"
+#include "esp8266/esp8266_rom_phy.h"
 #include <stdio.h>
 
 namespace {
@@ -96,11 +97,51 @@ int rom_image_tests()
     CHECK(machine.step() == XTENSA_OK && machine.cpu().reg(2) == 7);
     CHECK(machine.step() == XTENSA_OK && machine.cpu().pc() == image.entry_point);
     CHECK(machine.rom_calls() == 0); /* Actual ROM code, no host replacement. */
+    // Explicit hybrid mode accelerates known calls without replacing unknown
+    // routines or their read-only data. The default above remains native.
+    RomSegment delay=rom;delay.address=delay.physical_address=0x40008534;
+    CHECK(machine.load_rom(std::vector<RomSegment>(1,delay),&error));
+    machine.set_rom_hle(true);
+    machine.cpu().set_reg(0,image.entry_point);machine.cpu().set_reg(2,17);
+    machine.cpu().set_pc(delay.address);const u64 before_delay=machine.elapsed_us();
+    CHECK(machine.step()==XTENSA_OK && machine.cpu().pc()==image.entry_point);
+    CHECK(machine.rom_calls()==1 && machine.elapsed_us()==before_delay+17);
+    CHECK(machine.read(delay.address,3,value,true) && value==0x07a022);
+    machine.cpu().set_pc(rom.address);
+    CHECK(machine.step()==XTENSA_OK && machine.cpu().reg(2)==7);
+    CHECK(machine.step()==XTENSA_OK && machine.cpu().pc()==image.entry_point);
+    CHECK(machine.rom_calls()==1);
+    RomSegment init_stub=rom;init_stub.address=init_stub.physical_address=0x40009258;
+    CHECK(machine.load_rom(std::vector<RomSegment>(1,init_stub),&error));
+    machine.cpu().set_reg(2,42);machine.cpu().set_pc(init_stub.address);
+    CHECK(machine.step()==XTENSA_OK && machine.cpu().reg(2)==7);
+    CHECK(machine.step()==XTENSA_OK && machine.cpu().pc()==image.entry_point);
+    CHECK(machine.rom_calls()==1); // supplied initialization is never a no-op
+    RomSegment duplicate=rom;duplicate.address=duplicate.physical_address=0x4000143c;
+    CHECK(machine.load_rom(std::vector<RomSegment>(1,duplicate),&error));
+    machine.cpu().set_reg(2,42);machine.cpu().set_pc(duplicate.address);
+    CHECK(machine.step()==XTENSA_OK && machine.cpu().reg(2)==7);
+    CHECK(machine.step()==XTENSA_OK && machine.cpu().pc()==image.entry_point);
+    CHECK(machine.rom_calls()==1); // no jump into the replaced synthetic vector
+    machine.set_rom_hle(false);machine.cpu().set_pc(delay.address);
+    CHECK(machine.step()==XTENSA_OK && machine.cpu().reg(2)==7);
+    CHECK(machine.step()==XTENSA_OK && machine.cpu().pc()==image.entry_point);
+    CHECK(machine.rom_calls()==1);
     CHECK(!machine.load_rom(segments, &error)); /* Overlap is rejected. */
     CHECK(machine.load(Bytes(0x100000, (char)0xff), layout, false));
     segments[1].address = 0x12345678;
     CHECK(!machine.load_rom(segments, &error));
     CHECK(!machine.read(rom.address, 1, value, true)); /* Rejection was atomic. */
+    {
+        EspMachine atomic(esp::CHIP_ESP32);u32 vector_before=0,vector_after=0;
+        CHECK(atomic.read(0x40000080,3,vector_before,true));
+        RomSegment vector;vector.address=vector.physical_address=0x40000000;
+        vector.executable=true;vector.data.assign(0x100,'\0');
+        RomSegment invalid=vector;invalid.address=invalid.physical_address=0x12345678;
+        std::vector<RomSegment> rejected;rejected.push_back(vector);rejected.push_back(invalid);
+        CHECK(!atomic.load_rom(rejected,&error));
+        CHECK(atomic.read(0x40000080,3,vector_after,true) && vector_after==vector_before);
+    }
     /* Eleven nested CALL8 frames overflow the physical register file, then
      * RETW restores them through the real Xtensa ABI spill/fill sequences.
      * The image entry itself must have a valid caller frame from the loader. */
@@ -211,10 +252,11 @@ int rom_image_tests()
     CHECK(lx106.read(0x3fffc714, 4, value, false) && value == 0x3fffc718);
     CHECK(lx106.read(0x3fffc71c, 4, value, false) && value == 0x100000);
     CHECK(lx106.load(Bytes(0x100000, (char)0xff), layout, false));
+    CHECK(lx106.write(0x3fffc000,4,0x12345678));
     wr32le(&segments[0].data[0x108], 0x40030000);
     CHECK(!lx106.load_rom(segments, &error));
     CHECK(!lx106.read(0x40000080, 1, value, true));
-    CHECK(lx106.read(0x3fffc000, 4, value, false) && value == 0); /* atomic failure */
+    CHECK(lx106.read(0x3fffc000, 4, value, false) && value == 0x12345678); /* atomic failure preserves caller state */
     Bytes raw=rom.data;raw.resize(0x10000,'\0');
     raw.replace(0x1c0,6,H("22 a0 2a 00 70 00")); /* actual MOVI/WAIT in raw ROM */
     CHECK(lx106.load_rom(raw,&error));
@@ -226,7 +268,11 @@ int rom_image_tests()
     CHECK(!lx106.load_rom(raw.substr(0,0xffff),&error));
     raw[0x80]=0;
     CHECK(!lx106.load_rom(raw,&error) && contains(error,"reset vector"));
-    CHECK(!lx106.read(0x400001c0,1,value,true));
+    const Bytes &bridge=esp8266_rom_phy::bridge_code();
+    const u32 bridge_end=esp8266_rom_phy::BRIDGE_BASE+(u32)bridge.size();
+    CHECK(lx106.read(esp8266_rom_phy::BRIDGE_BASE,1,value,true) && value==(u8)bridge[0]);
+    CHECK(lx106.read(bridge_end-1,1,value,true) && value==(u8)bridge[bridge.size()-1]);
+    CHECK(!lx106.read(bridge_end,1,value,true));
     /* Flash entry skips the ROM's clock handoff. Recognize the real updater
      * and use its literal, even when the test relocates the RAM variable. */
     layout.chip=esp::CHIP_ESP32;layout.images[0].chip=esp::CHIP_ESP32;

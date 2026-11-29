@@ -7,7 +7,7 @@
 
 namespace esp {
 
-enum Chip { CHIP_UNKNOWN, CHIP_ESP8266, CHIP_ESP32 };
+enum Chip { CHIP_UNKNOWN, CHIP_ESP8266, CHIP_ESP32, CHIP_ESP32S3 };
 
 struct Segment {
     u32 address;
@@ -50,7 +50,9 @@ const char *chip_name(Chip chip);
 
 /* CHIP_UNKNOWN detects ESP8266 versus classic ESP32. Other ESP32 family
  * chip IDs are rejected explicitly, rather than executed on the wrong ISA.
- * Checksums, optional SHA-256 and ESP8266 v2 CRC are mandatory when present.
+ * Checksums, optional SHA-256, ESP8266 v2 CRC and Arduino embedded CRC are
+ * mandatory when present. crc_valid also reports Arduino embedded CRCs;
+ * crc_appended specifically identifies the v2 trailing CRC word.
  * On failure output is reset and err contains a reason, never firmware data. */
 bool parse_image(const Bytes &data, size_t offset, Chip expected, Image &out,
                  std::string *err = 0);

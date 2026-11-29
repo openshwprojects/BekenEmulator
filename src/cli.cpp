@@ -8,6 +8,7 @@
  * stderr and exits 1. */
 #include "beken/emulator.h"
 #include "emulator_backend.h"
+#include "esp/esp_adc.h"
 #include "beken/periph.h"
 #include "netstack.h"
 #include "wifipeer.h"
@@ -41,7 +42,7 @@ enum ActId {
     A_BLE_CORE, A_WIFI, A_WIFI_PEER, A_WIFI_SSID, A_WIFI_PASS, A_WIFI_CHANNEL, A_WIFI_MAC,
     A_NET_FORWARD, A_NET_OUT, A_NET_HTTP_GET, A_MQTT_PUBLISH, A_PCAP_IP, A_PCAP, A_SNAPSHOT_SAVE,
     A_SNAPSHOT_AT, A_SNAPSHOT_LOAD, A_GPIO_INPUT, A_ADC, A_DEEP_SLEEP_WAKE, A_KEY, A_CHIP, A_ROM,
-    A_XTAL_MHZ, A_PSRAM_MB, A_COUNT
+    A_ROM_HLE, A_XTAL_MHZ, A_PSRAM_MB, A_COUNT
 };
 enum Kind { K_HELP, K_TRUE, K_STORE, K_APPEND, K_POS };
 enum Type { T_STR, T_INT, T_PC };
@@ -140,10 +141,10 @@ void build_parser()
         "AES; staged advertisements are printed as [BLE_ADV] lines. No BLE "
         "radio is modelled. Rejected on chips without a modelled 5.x core.");
     add(A_WIFI, "--wifi", 0, K_TRUE, T_STR, 0,
-        "Model the RivieraWaves Wi-Fi MAC hardware at 0xC0000000 (TX/RX "
-        "descriptor DMA, the 1 MHz MAC clock, ABS timers, TBTT and the "
-        "six MAC FIQ lines) so the firmware's own Wi-Fi stack can "
-        "actually move frames. Pair with --wifi-peer to put a virtual "
+        "Enable the selected chip's Wi-Fi MAC and descriptor DMA so the "
+        "firmware's own stack can exchange frames. Beken uses RivieraWaves "
+        "MAC hardware; ESP8266 and classic ESP32 support legacy frames. "
+        "Pair with --wifi-peer to put a virtual "
         "access point / station and an IP network on the other side.");
     add(A_WIFI_PEER, "--wifi-peer", 0, K_STORE, T_STR, "ROLE",
         "Attach a virtual 802.11 peer plus a user-mode IP network to the MAC "
@@ -216,9 +217,10 @@ void build_parser()
         "Repeatable, e.g. --gpio-input 20:1 holds an active-low reset "
         "button high at its external pull-up idle state.");
     add(A_ADC, "--adc", 0, K_APPEND, T_STR, "CH:VALUE",
-        "Set SARADC analog input channel CH (0..15, chN, or P<pin>) to "
-        "VALUE (raw 10-bit 0..1023 or voltage with 'V'/'mV' suffix, e.g. "
-        "--adc 3:512 or --adc P26:1.65V). Repeatable.");
+        "Set ADC input CH or P<pin> to a raw code or voltage with V/mV suffix. "
+        "ESP32: ADC1 ch0..7, ADC2_CH0..9 or ADC-capable GPIO, raw0..4095, voltage0..3.3V. "
+        "ESP8266: ch0/A0/TOUT, raw0..1023, voltage0..1V. "
+        "Beken: ch0..15, raw10-bit or 3.3V scale. Repeatable.");
     add(A_DEEP_SLEEP_WAKE, "--deep-sleep-wake", 0, K_APPEND, T_STR, "SPEC",
         "Automatically wake the chip when it enters deep sleep (0x800104=0xADC1). "
         "SPEC is rtc (RTC timer), gpio (first wake-enabled GPIO), gpio:PIN "
@@ -231,6 +233,8 @@ void build_parser()
         "Default: BK7231; select BK7231U for its GPIO32..39 bank.");
     add(A_ROM, "--rom", 0, K_STORE, T_STR, "FILE",
         "Execute a chip mask-ROM image: an Espressif ROM ELF, or an ESP8266 64 KiB raw ROM binary.");
+    add(A_ROM_HLE, "--rom-hle", 0, K_TRUE, T_STR, 0,
+        "Accelerate validated leaf ROM calls (memory, string, delay, GPIO) while executing a supplied --rom image.");
     add(A_XTAL_MHZ, "--xtal-mhz", 0, K_STORE, T_INT, "MHZ",
         "Board crystal frequency: ESP8266 supports 24/26/40 MHz (default 26); "
         "ESP32 supports 26/40 MHz (default 40).");
@@ -1312,12 +1316,19 @@ int cli_main(int argc, char **argv)
     if (!parse_dp_specs(ns.list[A_TUYAMCU_DP], opt.tuyamcu_dps, err)
         || !parse_hex_blobs(ns.list[A_TUYAMCU_INJECT], opt.tuyamcu_injects, err)
         || !parse_deep_sleep_wakes(ns.list[A_DEEP_SLEEP_WAKE], opt.deep_sleep_wakes, err)
-        || !parse_gpio_inputs(ns.list[A_GPIO_INPUT], opt.gpio_inputs, err)
-        || !periph::parse_adc_specs(ns.list[A_ADC], ns.str[A_CHIP], opt.adc_inputs, &err))
+        || !parse_gpio_inputs(ns.list[A_GPIO_INPUT], opt.gpio_inputs, err))
         return value_error(err);
+    const std::string adc_chip=upper(strip(ns.str[A_CHIP]));
+    if(adc_chip=="ESP32" || adc_chip=="ESP32-S3" || adc_chip=="ESP32S3" || adc_chip=="ESP8266") {
+        const esp::Chip ec = (adc_chip=="ESP32-S3" || adc_chip=="ESP32S3") ? esp::CHIP_ESP32S3 :
+                             (adc_chip=="ESP32" ? esp::CHIP_ESP32 : esp::CHIP_ESP8266);
+        if(!esp::parse_adc_inputs(ns.list[A_ADC],ec,
+                                  opt.adc_inputs,opt.adc_voltage_inputs,&err))return value_error(err);
+    } else if(!periph::parse_adc_specs(ns.list[A_ADC],ns.str[A_CHIP],opt.adc_inputs,&err))return value_error(err);
 
     opt.chip = ns.str[A_CHIP];
     opt.rom_path = ns.str[A_ROM];
+    opt.rom_hle = ns.flag[A_ROM_HLE];
     if (ns.given[A_PSRAM_MB]) {
         const long long mb=ns.num[A_PSRAM_MB];
         if(mb!=0 && mb!=2 && mb!=4 && mb!=8)

@@ -28,12 +28,19 @@ backend tests remain in `tests/`. Module paths below omit `.cpp` / `.h` suffixes
 | Espressif hardware | `src/esp/esp_machine`, `src/esp8266/esp8266_mmio`, `src/esp32/esp32_mmio`, `src/esp/esp_spi`, `src/esp/esp_uart`, `src/esp32/esp32_interrupts` | Shared memory/ROM, UART and NOR flash, separate chip registers, interrupt matrix and hardware timers |
 | Legacy ESP timers | `src/esp/esp_frc_timers`, `src/esp8266/esp8266_timers` | Shared FRC counter math with separate chip address maps, interrupt routing and acknowledgment rules |
 | ESP8266 watchdog | `src/esp8266/esp8266_watchdog` | Clocked interrupt/reset stages, feed operations and reset delivery during CPU waits |
-| ESP8266 MAC | `src/esp8266/esp8266_wdev`, `src/esp8266/esp8266_mac_timers` | Interrupt latches, key RAM, receive configuration and TSF alarm delivery during CPU waits; packet transport is still in development |
+| ESP8266 MAC | `src/esp8266/esp8266_wdev`, `src/esp8266/esp8266_mac_timers` | Interrupt latches, key RAM, receive configuration and TSF alarm delivery during CPU waits |
 | ESP8266 legacy Wi-Fi DMA | `src/esp8266/esp8266_wifi_dma`, `src/esp/esp_wifi` | Guest descriptor chains, timed CCK/OFDM transmission and reception, CRC/FCS, address matching, completion interrupts and explicit peer ACK outcomes |
 | ESP8266 radio state | `src/esp8266/esp8266_radio` | Channel decoding, RF/baseband readiness and tuning/gating changes observed from modeled registers |
 | ESP32 analog / receiver controls | `src/esp32/esp32_analog`, `src/esp32/esp32_phy` | BBPLL transactions, indexed PHY trim RAM, and separate AGC/CCA configuration and reset state |
 | Radio arithmetic | `src/esp/esp_rf_math` | Shared PLL divider decoding and configurable oscillator tuning curves, independent of chip registers |
 | ESP32 RTC pads | `src/esp32/esp32_rtc_io` | Pad mux, shared pulls, RTC GPIO and latched hold state across digital reset |
+| ESP32 PWM | `src/esp32/esp32_ledc` | Eight timers, sixteen LEDC channels, buffered updates, fades, GPIO matrix outputs and interrupts |
+| ESP32 I2C | `src/esp32/esp32_i2c` | Two master FIFO controllers, command lists, timed transfers, external slave callbacks, ACK/NACK, clock stretching and interrupts |
+| ESP32 peripheral SPI | `src/esp32/esp32_spi`, `src/esp32/esp32_spi_dma` | SPI2/SPI3 FIFO and DMA masters, command/address/data phases, external slave callbacks, clock/reset control and completion interrupts |
+| ESP8266 peripheral SPI | `src/esp8266/esp8266_hspi` | HSPI FIFO master using the shared transfer engine, Arduino-compatible registers, timed completion and interrupts, separate from flash SPI0 |
+| ESP ADC | `src/esp/esp_adc` | ESP32 ADC1/ADC2 RTC one-shot conversion and ESP8266 TOUT, injected raw or voltage inputs, timed completion and controller ownership |
+| ESP GPIO ROM services | `src/esp/esp_rom_gpio` | GPIO input/output, pad mux, matrix routing and interrupt configuration through the modeled bus |
+| ESP32 legacy Wi-Fi DMA | `src/esp32/esp32_wifi_dma` | Validated RX/TX descriptor chains, FCS, legacy PHY metadata, timed TX queues and peer-dependent ACK completion |
 | ESP32 AES | `src/esp32/esp_aes`, `src/crypto_prims` | AES-128/192/256 encrypt/decrypt, independent key/input/output byte orders, clock gating and reset |
 | ESP32 cache faults | `src/esp32/esp32_cache` | Per-core cache fault status, MMU diagnostics and interrupt routing |
 | ESP device state | `src/esp/esp_state` | Reserved private state ranges shared by map-backed device models |
@@ -74,8 +81,8 @@ make check      # build and run module unit tests
 ./self_test -k "MathDemo"       # run a filtered subset of firmware test cases
 ```
 
-ESP32-specific CI suites are temporarily commented out in
-`.github/workflows/test.yml` during bring-up; `./unittests` still runs them locally.
+CI runs the shared, ESP8266 and ESP32 hardware suites. Private firmware dumps
+are tested separately with the hash-pinned fixture runner below.
 
 ## Espressif backends (in development)
 
@@ -85,7 +92,7 @@ The CLI and desktop chip selector share the same backend registry. In the CLI:
 ./bekensim firmware.bin --chip ESP8266 --with-boot
 ./bekensim firmware.bin --chip ESP32 --with-boot
 ./bekensim firmware.bin --chip ESP32 --with-boot --rom /path/to/esp32_rev0_rom.elf
-./bekensim Sonoff-NSPanel.bin --chip ESP32 --with-boot --psram-mb 8 --rom /path/to/esp32_rev300_rom.elf
+./bekensim Sonoff-NSPanel.bin --chip ESP32 --with-boot --psram-mb 8 --adc GPIO38:1557mV --rom /path/to/esp32_rev300_rom.elf
 ```
 
 `--with-boot` executes the dump's bootloader. Without it, the loader places the
@@ -115,20 +122,99 @@ UART0 appears in the primary console, with UART1/UART2 output in the second pane
 
 The stock firmware acceptance tests are still being brought up. A validated
 image or a bootloader banner does **not** establish that its application boots.
-Unsupported hardware and instructions produce explicit failures. ESP8266 Wi-Fi
-registers and packet DMA have unit and guest receive tests, but connecting the
-ESP radio to the virtual network remains unfinished. ESP snapshots and several
-peripheral controls are not implemented yet.
+Unsupported hardware and instructions produce explicit failures. Both chips
+have legacy Wi-Fi DMA models connected to the virtual radio peer. OpenBeken
+ESP32 and ESP8266 pass transmit/receive checks that require the guest to consume
+an injected frame, recycle its DMA buffer and continue executing. Both pinned
+OpenBeken images also pass association, DHCP, ARP, ping and complete HTTP tests
+in native, accelerated and built-in ROM modes. Real ESP-IDF 5.3.6 and Arduino
+ESP8266 3.1.2 SDK fixtures also complete WPA2 authentication, DHCP, ARP, ping
+and encrypted HTTP in native and accelerated ROM modes; the ESP32 fixture
+also passes with the built-in ROM services. CCMP and TKIP have
+published-vector and DMA tests, including authentication failures and replay
+rejection. ESP32 Bluetooth connection handling and several peripheral
+controls remain incomplete. ESP8266 has no Bluetooth radio.
+ESP snapshots are not implemented yet.
+
+`--adc GPIO34:550mV` supplies an ESP32 analog input. `ADC1_CH0` through
+`ADC1_CH7` and `ADC2_CH0` through `ADC2_CH9` select explicit channels; plain
+channel numbers select ADC1. `--adc TOUT:512` supplies an ESP8266 10-bit raw
+input. ESP32 raw inputs use 12-bit values, reduced according to the guest's
+resolution. Voltage inputs use a deterministic nominal attenuation curve;
+they do not reproduce chip-specific calibration. ADC DMA, ULP and internal
+test-source conversions remain unsupported.
 
 ```sh
 ./unittests backends esp_image esp_image_dump xtensa esp_machine esp32_mmio esp_timing esp_spi esp_interrupts esp_exceptions esp_uart esp_eri esp32_rng esp_multicore esp_memory esp_resets esp_psram esp_gpio rom_image
 ESP_FLASH_DUMPS=/path/to/FlashDumps make check-esp-dumps
 ./esp_firmware /path/to/FlashDumps --app --filter "Tuya BW-SHP6" --trace
+./esp_firmware /path/to/FlashDumps --app --filter "OpenBeken" --wifi-rx
+./esp_firmware /path/to/FlashDumps --app --filter "OpenBeken" --wifi-probe-reply
+./esp_firmware /path/to/FlashDumps --app --filter "OpenBeken ESP32" --wifi-network
 ```
 
+`--wifi-probe-reply` adds a stricter softAP check to the receive test: after
+injecting an isolated probe request, the guest must transmit a valid probe
+response to the test station with the selected AP's source, BSSID and SSID
+within one simulated second. Unrelated beacons and responses do not count.
+The existing `--wifi-rx` check continues to require DMA reception, recycling
+and subsequent execution without requiring this additional management reply.
+OpenBeken ESP32 passes the stricter reply check with the rev300 silicon ROM
+and `--rom-hle`; OpenBeken ESP8266 passes with the built-in ROM services.
+
+ESP32 transmission captures the submitted descriptor chain, serializes the
+eight queues, and delivers completion after legacy PHY airtime and, for
+unicast, the ACK window. A peer must acknowledge the frame for success;
+an absent peer produces ACK timeout. The guest retains retry and rate-control
+decisions. Masked interrupts do not stop radio progress or peer delivery,
+and MAC reset cancels pending transmissions. This functional timing model
+does not reproduce EDCA contention, collisions or physical RF waveforms.
+The CLI and network acceptance runner share a bounded receive queue that
+serializes peer frames, respects transmit turnaround, and retries a busy
+receiver for at most 100 ms. The queue advances while the CPU sleeps and
+discards pending frames on reset; disabled receivers and channel mismatches
+drop frames.
+
+`--wifi-network` attaches the CLI's offline virtual station and IP stack. It
+requires an associated station, a DHCP address from the guest, an ICMP reply,
+and a complete successful HTTP response or redirect to `GET /`, followed by at least
+100,000 guest instructions and one simulated second with the link still up.
+The DHCP fallback address does not qualify. HTTP framing must be complete,
+including the declared body length, final chunk, or connection close.
+Guest resets fail this test. Run it separately from the isolated receive and
+probe tests. It does not enable host network forwarding or internet access.
+The pinned OpenBeken ESP32 image passes this test with the built-in ROM services,
+and with the rev300 silicon ROM in both native and `--rom-hle` modes.
+
+For encrypted networking, `--wifi-passphrase` configures the virtual station's
+WPA2-PSK credentials. The station negotiates CCMP pairwise traffic and accepts
+CCMP or TKIP group keys from the guest AP. Key installation, the four-way
+handshake, protected data and retransmissions run through the guest firmware
+and radio DMA. Frames received before their key is installed are dropped so
+normal protocol retransmission can recover. Unsupported ciphers or TKIP
+fragmentation produce an explicit diagnostic. TKIP Michael-failure reporting
+and countermeasures are not yet implemented.
+
+The SDK fixtures use the public test password `codex-test-123` and require the
+`WIFI_WPA2_HTTP_SERVED` application marker plus the complete network exchange:
+
+```sh
+python tests/esp/build_wifi_smoke.py --auth wpa2
+python tests/esp/build_pio_smoke.py --fixture wpa2 --jobs 2
+./esp_firmware --firmware build/esp-wifi-smoke/esp_wifi_smoke_flash.bin --chip ESP32 --boot-marker "Loaded app from partition" --app-marker WIFI_WPA2_HTTP_SERVED --wifi-network --wifi-passphrase codex-test-123
+./esp_firmware --firmware build/esp-pio-wpa2/esp8266.bin --chip ESP8266 --app --app-marker WIFI_WPA2_HTTP_SERVED --wifi-network --wifi-passphrase codex-test-123
+```
+
+Set `ESP32_ROM` or `ESP8266_ROM` for native execution; add `--rom-hle` for
+acceleration. Both modes pass these encrypted-network fixtures. The builders
+record SDK/compiler versions and image hashes alongside their output.
+The ESP32 fixture also passes without an external ROM. Its non-reentrant libc
+wrappers delegate through the SDK's installed reentrancy and syscall callbacks;
+the emulator does not open host files for guest libc calls.
+
 On PowerShell, set `$env:ESP_FLASH_DUMPS = 'W:/GIT/FlashDumps'` before running the
-test executable. The fixture manifest in `tests/esp/esp_fixtures.h` pins two ESP8266
-Tuya dumps and an ESP32 Sonoff NSPanel dump by SHA-256. The dedicated
+test executable. The fixture manifest in `tests/esp/esp_fixtures.h` pins thirteen
+Tuya, Sonoff, Emporia and OpenBeken images by SHA-256. The dedicated
 `esp_firmware` tests require actual UART boot/application milestones followed by
 at least 100,000 guest instructions and one simulated second without another
 reset. Query-based fixtures must answer a fresh command after their first
@@ -139,8 +225,164 @@ do not satisfy this interaction check. Execution must continue for one simulated
 second after release. A reset discards previously observed milestones
 and outstanding queries. Missing or changed fixtures fail. Set `ESP32_ROM` or
 `ESP8266_ROM` to supply a silicon ROM image to these tests. Firmware bytes remain external.
-The runner defaults to 500 million steps and 600 seconds per sample; `--steps`
-and `--timeout` adjust those limits. `--trace` records both ESP32 program counters.
+The BW-SHP6 fixture waits six simulated seconds before settling and pressing
+its button. The stock application ignores short presses until its 300 ms startup
+timer has fired eleven times. `--button-delay-ms` overrides this fixture-specific
+readiness delay for diagnostics. The runner defaults to 800 million steps and
+600 seconds per sample; `--steps`
+and `--timeout` adjust those limits. `--progress` prints periodic counters;
+`--trace` additionally records the latest instructions on each CPU for failures.
+
+The NSPanel acceptance fixture supplies `GPIO38:1557mV`. This approximates a 10 kOhm
+thermistor at 25 C with its 11.2 kOhm divider on a 3.3 V supply, following the
+[board's sensor configuration](https://github.com/olicooper/esphome-nspanel-lovelace-native/blob/dev/advanced-example.yaml).
+Its pinned fixture also supplies 8 MiB PSRAM. Use `--adc` to override the sensor
+input for another test condition. The factory query and continued
+execution pass with the supplied ESP32 rev300 ROM and `--rom-hle`.
+
+With a supplied ROM, the runner's optional `--rom-hle` accelerates selected
+memory, string, delay, GPIO and ESP8266 SHA-1/HMAC/PBKDF2 services while keeping native ROM initialization,
+allocators and radio code. The default executes the supplied ROM instructions.
+
+`tests/esp/benchmark_firmware.py` compares saved runner binaries with alternating
+paired runs, input hashes, host CPU time and wall time. It requires successful
+application acceptance, no resets and identical guest counters before reporting
+a speed comparison. Logs and the JSON report go under `build/esp-benchmark`:
+
+```sh
+python tests/esp/benchmark_firmware.py --baseline /path/to/old/esp_firmware --candidate ./esp_firmware --firmware /path/to/OpenESP32.bin --chip ESP32 --app-marker "Main_Init_After_Delay done" --runs 3
+```
+
+This script uses the built-in ROM services unless `--rom /path/to/rom` is given;
+add `--rom-hle` to compare accelerated execution with that ROM.
+
+For reproducible UART, timer and button/relay tests without a private dump,
+`tests/esp/build_pio_smoke.py` compiles freestanding images using installed
+PlatformIO Xtensa toolchains and esptool. It writes compiler versions and hashes
+alongside the images. ESP32 uses its native windowed ABI; ESP8266 uses call0.
+These small images exercise guest instructions and hardware, without an SDK or radio:
+
+```sh
+python tests/esp/build_pio_smoke.py
+./esp_firmware --firmware build/esp-pio-smoke/esp8266.bin --chip ESP8266 --app --app-marker "PIO ESP8266 timer+uart+gpio ready" --command status --button-pin 13 --relay-pin 15
+./esp_firmware --firmware build/esp-pio-smoke/esp32.bin --chip ESP32 --app --app-marker "PIO ESP32 timer+uart+gpio ready" --command status --button-pin 13 --relay-pin 15
+```
+
+The ADC fixture compiles the installed ESP-IDF 5 low-level ADC driver for ESP32
+and exercises the SDK register/readout sequence on ESP8266:
+
+```sh
+python tests/esp/build_pio_smoke.py --fixture adc
+./esp_firmware --firmware build/esp-pio-adc/esp32.bin --chip ESP32 --app --app-marker "PIO ESP32 ADC PASS" --adc GPIO34:550mV --adc GPIO4:550mV
+./esp_firmware --firmware build/esp-pio-adc/esp8266.bin --chip ESP8266 --app --app-marker "PIO ESP8266 ADC PASS" --adc TOUT:512
+```
+
+The SPI fixture compiles the installed ESP-IDF 5 SPI HAL and exercises both
+SPI2 and SPI3, modes 0 through 3, full/half-duplex transfers and completion
+acknowledgement. Undriven MISO reads high:
+
+```sh
+python tests/esp/build_pio_smoke.py --fixture spi
+./esp_firmware --firmware build/esp-pio-spi/esp32.bin --chip ESP32 --app --app-marker "PIO ESP32 SPI2+SPI3 SDK-HAL PASS"
+```
+
+The SPI DMA fixture compiles the installed ESP-IDF 5 SPI low-level driver and
+unchanged `soc/lldesc.c`. It checks 4100-byte descriptor chains on both
+controllers, RX length/ownership writeback, DMA interrupt acknowledgement,
+both bit orders and the SDK's null RX link for full-duplex TX-only transfers:
+
+```sh
+python tests/esp/build_pio_smoke.py --fixture spi_dma
+./esp_firmware --firmware build/esp-pio-spi_dma/esp32.bin --chip ESP32 --app --app-marker "PIO ESP32 SPI DMA SDK PASS"
+```
+
+The ESP8266 HSPI fixture compiles the installed Arduino SPI implementation and
+exercises all four modes, both bit orders, duplex transfers and the high FIFO
+buffer:
+
+```sh
+python tests/esp/build_pio_smoke.py --fixture hspi
+./esp_firmware --firmware build/esp-pio-hspi/esp8266.bin --chip ESP8266 --app --app-marker "PIO ESP8266 HSPI Arduino PASS"
+```
+
+The simulator's `EspMachine::set_spi_bus(controller, bus)` interface attaches
+an external device through `Esp32Spi::Bus`. Use controller 1 for ESP8266 HSPI,
+or 2/3 for ESP32 SPI2/SPI3. The caller owns the bus object.
+Transfers expose command, address, dummy and data phases with chip-select and
+completion timing. ESP32 DMA uses the two shared channels selected by DPORT,
+three-word descriptors in DMA-capable SRAM, and separate DMA interrupts.
+Descriptor ownership, bounds, alignment and chain length are validated before
+the transfer; simultaneous use of one channel by both masters is rejected.
+Clock gating pauses transfers and reset cancels them. RX lengths must contain
+whole bytes; half-duplex DMA cannot combine both MOSI and MISO data phases.
+Buffer/descriptor writeback and DMA completion interrupts occur at transaction
+completion. Individual AHB beats, intermediate descriptor progress and
+`OUT_EOF_MODE` prefetch-versus-pop timing are not simulated.
+ESP8266 HSPI DMA, continuous DMA, slave mode, dual/quad data and three-wire
+transfers remain unsupported; individual SCLK/MOSI edges are not GPIO events.
+
+`tests/esp/build_bt_smoke.py --idf-path /path/to/esp-idf --jobs 4` builds a
+separate ESP32 controller fixture with an installed ESP-IDF environment. Run
+its merged `build/esp-bt-smoke/esp_bt_smoke_flash.bin` with `ESP32_ROM` set,
+`--boot-marker "Loaded app from partition"` and `--app-marker BT_HCI_VERSION_OK`.
+This fixture requires real HCI Reset and Read Local Version completion events
+through the SDK's VHCI interface. `--mode ble|classic|btdm` selects the controller
+configuration; use a separate `--output` directory for each configuration.
+For the modem-sleep regression, build with `--mode btdm --modem-sleep` and
+`--output build/esp-bt-smoke-sleep`. The guest idles before each HCI command so
+both commands exercise the controller's sleep and early-wake sequence. Native
+ROM and accelerated ROM runs pass these checks and subsequent execution.
+`--advertising` additionally sends genuine LE advertising parameter, data and
+enable commands; use `--app-marker BT_ADV_COMMAND_ACCEPTED` for that fixture.
+Add `--ble-advertising` to require independently observed packets as well:
+the runner verifies the public address and payload, channels 37/38/39,
+CRC and whitening, LE 1M airtime, repeated 100–110 ms advertising events,
+and continued execution without a controller reset. The SDK fixture passes
+in native and accelerated ROM modes, with 30 verified packets across ten
+events in each run. The command marker alone only checks controller responses.
+Build with `--scanning --mode btdm` and run with `--ble-scanning` and
+`--app-marker BT_SCAN_REPORT_OK` to exercise passive BLE reception. An independent
+test advertiser rotates channels 37/38/39 and supplies physical LE 1M packets.
+The SDK must return at least twelve matching HCI advertising reports, recycling
+its eight receive descriptors; the runner also requires reception on all three
+channels and continued scan windows without a reset. Native and accelerated
+ROM runs each pass with 43 received packets and fourteen completed windows.
+For active scanning, build with `--active-scanning --mode btdm` and run with
+`--ble-active-scanning --app-marker BT_ACTIVE_SCAN_REPORT_OK`. The external
+advertiser answers genuine SCAN_REQ packets with matching SCAN_RSP packets.
+The runner verifies addresses, CRC, channel, 150 us inter-frame spacing and
+at least twelve SDK scan-response reports. Native and accelerated ROM runs
+each pass with 42 request/response exchanges across all three channels,
+thirteen completed scan windows and continued execution without a reset.
+`provenance.json` records the SDK, compiler, controller library, configuration
+and image hashes.
+
+The classic Bluetooth timing model implements request-driven sleep, elapsed
+low-power cycles, timed/early wake, clock correction, reset cancellation and
+the RWBT interrupt. Its 23-bit kernel and 27-bit scheduler comparators use
+10 ms and 625 us ticks, including wraparound and interrupt acknowledgment.
+The supported low-power clock is the main crystal with an
+integer divider. Wake latency is one low-power clock period and correction
+completion takes one simulated microsecond; analog wake latency is not
+modeled. Nonconnectable legacy BLE advertising reads the guest's exchange-RAM
+event and transmit descriptors and raises the normal event-end interrupt;
+the SDK produces the next event itself. Packet airtime is exact for LE 1M.
+The 150 us gap between advertising channels is a deterministic functional
+model assumption, not a measurement of ESP32 radio switching latency.
+Public-address, unfiltered passive and active scanning accept legacy
+advertisements with validated CRC and whitening. They model scan windows,
+channel rotation, timed receive DMA, descriptor ownership, receive thresholds,
+and event-end interrupts; the guest controller generates HCI reports itself.
+Active scanning transmits SCAN_REQ and accepts correctly addressed SCAN_RSP
+packets at the specified inter-frame spacing. Its bounded backoff follows
+the Bluetooth Core example with a deterministic pseudorandom sequence;
+this does not model the chip's RF noise or hardware random-number timing.
+Scan-channel retuning is atomic in this functional model. Privacy/whitelist
+filtering, connectable advertising, BLE connections and classic Bluetooth
+packet transport remain unsupported.
+
+The loader preserves the supplied flash byte-for-byte. In particular, it does
+not silently convert OpenBeken configuration or manufacture an NVS partition.
 
 The radio calibration peripherals use deterministic functional models. ESP8266
 idle I/Q samples vary by at most three ADC units, and PLL calibration takes

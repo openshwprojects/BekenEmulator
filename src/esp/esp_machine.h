@@ -4,38 +4,65 @@
 #include "esp/esp_image.h"
 #include "arch/xtensa/xtensa_cpu.h"
 #include "esp32/esp32_interrupts.h"
+#include "esp32s3/esp32s3_interrupts.h"
+#include "esp32/esp32_ledc.h"
+#include "esp32/esp32_i2c.h"
+#include "esp32/esp32_spi.h"
+#include "esp8266/esp8266_hspi.h"
 #include "esp8266/esp8266_timers.h"
 #include "esp8266/esp8266_wifi_dma.h"
+#include "esp32/esp32_wifi_dma.h"
+#include "esp32/esp32_ble_radio.h"
 #include "esp8266/esp8266_radio.h"
 #include "esp/esp_uart.h"
+#include "esp/esp_adc.h"
 #include "rom_image.h"
 
 /* A chip owns its address map and peripherals; XtensaCpu only sees a bus.
  * ROM services are explicit ABI implementations. Unknown ROM addresses and
  * peripherals fail closed instead of silently returning fabricated values. */
-class EspMachine : public XtensaBus {
+class EspMachine : public XtensaBus, private Esp32SpiDma::Memory {
 public:
     explicit EspMachine(esp::Chip chip);
     bool load(const Bytes &flash, const esp::FlashImage &layout, bool bootloader,
               std::string *error = 0);
     bool load_rom(const std::vector<RomSegment> &segments, std::string *error = 0);
     bool load_rom(const Bytes &image, std::string *error = 0);
+    /* Optional acceleration of known ABI calls with a supplied mask ROM.
+     * Unknown code and all ROM data still use the supplied image. */
+    void set_rom_hle(bool enabled) { rom_hle_=enabled; }
     XtensaResult step();
     XtensaResult run(u64 max_steps);
     virtual bool read(u32 address, unsigned size, u32 &value, bool instruction);
     virtual bool write(u32 address, unsigned size, u32 value);
+    virtual bool fetch_instruction(u32 address,u32 &opcode,unsigned &length,u32 &fault);
     virtual bool external_read(u32 address, u32 &value);
     virtual bool external_write(u32 address, u32 value);
     XtensaCpu &cpu(unsigned core = 0) { return core == 1 ? cpu1_ : cpu_; }
     const XtensaCpu &cpu(unsigned core = 0) const { return core == 1 ? cpu1_ : cpu_; }
     unsigned active_core() const { return active_core_; }
-    unsigned core_count() const { return chip_ == esp::CHIP_ESP32 ? 2 : 1; }
-    const std::string &uart() const { return uarts_[0].output(); }
+    unsigned core_count() const { return (chip_ == esp::CHIP_ESP32 || chip_ == esp::CHIP_ESP32S3) ? 2 : 1; }
+    const std::string &uart() const { return uart(0); }
     const std::string &uart(unsigned index) const;
+    const std::string &usb_serial_tx() const { return usb_tx_; }
     void receive_uart(unsigned index, const Bytes &data);
+    void receive_usb_serial(const Bytes &data);
     void feed_uart(int port, const Bytes &data) { if (port >= 0) receive_uart((unsigned)port, data); }
     bool set_gpio_input(int pin, int level);
-    bool gpio_state(unsigned pin, bool &input, bool &output, bool &enabled) const;
+    bool gpio_state(unsigned pin, bool &input, bool &output, bool &enabled, bool *pullup = 0) const;
+    std::string pwm_summary() const;
+    /* External I2C bus adapters are caller-owned; detach before destruction. */
+    bool set_i2c_bus(unsigned controller,Esp32I2c::Bus *bus);
+    /* SPI controller is ESP32 2/3 or ESP8266 1 (HSPI); caller owns the bus. */
+    bool set_spi_bus(unsigned controller,Esp32Spi::Bus *bus);
+    bool set_adc_input(int channel,int raw) {return set_adc_input(1,channel,raw);}
+    bool set_adc_voltage(int channel,int millivolts) {return set_adc_voltage(1,channel,millivolts);}
+    bool set_adc_input(unsigned unit,int channel,int raw) {
+        return channel>=0 && adc_.set_input(chip_,esp::adc_input_key(chip_,unit,(unsigned)channel),raw,false);
+    }
+    bool set_adc_voltage(unsigned unit,int channel,int millivolts) {
+        return channel>=0 && adc_.set_input(chip_,esp::adc_input_key(chip_,unit,(unsigned)channel),millivolts,true);
+    }
     const std::string &diagnostic() const { return diagnostic_; }
     u64 instructions() const { return cpu_instructions()+rom_calls_; }
     u64 rom_calls() const { return rom_calls_; }
@@ -63,6 +90,20 @@ public:
     /* Radio adapters pass actual frame bytes through hardware descriptors.
      * Callers own the peer lifetime and enforce channel reception policy. */
     bool set_wifi_air(Esp8266WifiDma::Air *air);
+    bool set_ble_air(esp32_ble_radio::Air *air) {
+        if(chip_!=esp::CHIP_ESP32)return false;
+        ble_tx_.set_air(air);return true;
+    }
+    u64 ble_transmissions() const {return ble_tx_.transmissions();}
+    u64 ble_events() const {return ble_tx_.events();}
+    bool ble_scanning() const {return ble_enabled_ && ble_tx_.scanning();}
+    unsigned ble_receive_channel() const {return ble_scanning()?ble_tx_.receive_channel():0;}
+    u64 ble_receptions() const {return ble_tx_.receptions();}
+    u64 ble_scan_events() const {return ble_tx_.scan_events();}
+    /* Full LE1M physical packet, including preamble, access address, whitening
+     * and CRC. READY queues reception; guest DMA/IRQ follows packet airtime. */
+    esp32_ble_radio::Result receive_ble(unsigned channel,const Bytes &packet,
+        int rssi,std::string *error=0);
     typedef esp8266_radio::State WifiRadioState;
     bool wifi_radio_state(WifiRadioState &state);
     Esp8266WifiDma::ReceiveResult receive_wifi(const Bytes &frame,
@@ -82,22 +123,38 @@ private:
     esp::Chip chip_;
     XtensaCpu cpu_, cpu1_;
     Esp32Interrupts interrupts_;
+    Esp32s3Interrupts s3_interrupts_;
+    Esp32Ledc ledc_;
+    Esp32I2c i2c_[2];
+    Esp32Spi spi_[2];
+    Esp8266Hspi hspi_;
+    EspAdc adc_;
     Esp8266Timers frc_timers_;
     Esp8266WifiDma wifi_dma_;
+    esp32_wifi_dma::Transmitter wifi_tx_;
+    esp32_ble_radio::Transmitter ble_tx_;
     std::vector<ClockedDevice *> clocked_devices_;
     unsigned active_core_, next_core_;
     bool app_reset_;
+    bool core_controls_dirty_,app_clocked_;
+    unsigned available_cores_;
     enum ResetDomain { RESET_NONE, RESET_CPU, RESET_DIGITAL, RESET_RTC };
     ResetDomain reset_domain_;
     unsigned reset_mask_, reset_reason_, reset_count_;
     u64 rtc_epoch_us_;
     u64 retired_cpu_instructions_;
     Bytes flash_, psram_;
+    esp::Image loaded_image_;
+    bool has_loaded_image_, loaded_bootloader_;
     std::vector<Region> regions_;
     std::map<u32, u32> registers_;
     EspUart uarts_[3];
+    std::string usb_tx_;
+    std::deque<u8> usb_rx_;
     std::map<unsigned,int> gpio_external_;
     u64 gpio_levels_;
+    u64 gpio_pwm_pins_,gpio_pwm_next_apb_,gpio_pwm_next_us_;
+    u64 gpio_pwm_due_apb_[49],gpio_pwm_due_us_[49];
     std::string diagnostic_;
     struct RomOutput {
         u32 return_pc, callback;
@@ -110,19 +167,24 @@ private:
     u64 rom_calls_, delay_us_, clock_origin_instructions_, clock_skipped_cycles_;
     u64 apb_origin_ticks_, apb_origin_delay_us_;
     u64 rtc_wake_us_, rtc_calibration_us_, esp8266_timer_check_ticks_;
+    u64 rtc_check_apb_ticks_,rtc_check_us_;
+    u64 bluetooth_event_us_;
     u32 cpu_mhz_, xtal_mhz_, flash_window_, random_;
-    bool cache_enabled_;
+    bool cache_enabled_,rom_hle_,ble_enabled_;
     XtensaResult stopped_;
 
     void initialize_memory();
+    const u8 *esp32_mmu_fetch(u32 address);
     void request_reset(ResetDomain domain,unsigned cpu_mask,unsigned reason);
     bool apply_pending_reset();
     void initialize_flash_descriptor();
     Region *region(u32 address, unsigned size);
+    virtual bool spi_dma_access(u32 address,void *data,unsigned length,bool write);
     bool load_segment(const esp::Segment &segment, std::string *error);
     bool uart_address(u32 address, unsigned &index, u32 &offset) const;
     void uart_transmit(unsigned index, u8 byte);
     void update_uart_interrupts();
+    void advance_uart_interrupts();
     bool cycles_to_uart_interrupt(u64 &cycles) const;
     bool gpio_mmio_read(u32 address, u32 &value);
     bool gpio_mmio_write(u32 address, u32 value);
@@ -136,8 +198,11 @@ private:
     bool update_esp32_rtc();
     bool cycles_to_esp32_rtc(u64 &cycles) const;
     void update_esp32_interrupts();
+    bool update_bluetooth();
+    Esp8266WifiDma::Air *wifi_air_if_ready();
     bool cycles_to_esp32_interrupt(u64 &cycles) const;
     bool update_esp8266_timers();
+    void update_hspi_interrupt();
     bool cycles_to_esp8266_timer(u64 &cycles) const;
     bool esp8266_timer_read(u32 address, u32 &value);
     bool esp8266_timer_write(u32 address, u32 value);
@@ -148,6 +213,18 @@ private:
     bool esp32_psram_read(u32 address, unsigned size, u32 &value,
                          bool instruction, bool &handled);
     bool esp32_psram_write(u32 address, unsigned size, u32 value, bool &handled);
+    u64 esp32s3_systimer_ticks() const;
+    bool cycles_for_systimer_ticks(u64 ticks, u64 &cycles) const;
+    const u8 *esp32s3_mmu_fetch(u32 address);
+    bool esp32s3_mmu_read(u32 address, unsigned size, u32 &value,
+                          bool instruction, bool &handled);
+    bool esp32s3_mmu_write(u32 address, unsigned size, u32 value, bool &handled);
+    bool update_esp32s3_rtc();
+    bool cycles_to_esp32s3_rtc(u64 &cycles) const;
+    void update_esp32s3_interrupts();
+    bool cycles_to_esp32s3_interrupt(u64 &cycles) const;
+    bool esp32s3_mmio_read(u32 address, u32 &value);
+    bool esp32s3_mmio_write(u32 address, u32 value);
     bool esp8266_mmio_read(u32 address, u32 &value);
     bool esp8266_mmio_write(u32 address, u32 value);
     bool fault(const char *operation, u32 address);
@@ -172,6 +249,7 @@ private:
     bool select_runnable_core();
     void update_core_controls();
     void advance_clocked_cores(u64 cycles, int except_core = -1);
+    bool pro_rom_bootstrap();
     bool app_rom_bootstrap();
     u32 register_value(u32 address) const;
 };

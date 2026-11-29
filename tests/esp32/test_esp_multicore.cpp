@@ -93,6 +93,18 @@ int esp_multicore_tests()
     machine.cpu(1).set_reg(5,0x3ffb1000);machine.cpu(1).set_reg(6,0x3ff40000);
     CHECK(machine.run(20)==XTENSA_OK && machine.uart()=="B");
     CHECK(machine.cpu(1).waiting() && machine.cpu(0).instructions()>40);
+    /* Normal APP bootstrap uses APP's private ROM stack, not PRO's stack.
+     * The old fallback overlapped the live bootloader caller and corrupted
+     * its window-overflow back-link when both CPUs started an application. */
+    layout=firmware();
+    layout.images[0].segments[0].data.replace(0x100,6,H("36 41 00 00 70 00"));
+    CHECK(machine.load(flash,layout,false));
+    CHECK(machine.write(0x3ffe3ea4,4,0x11223344));
+    CHECK(release(machine,0x40080100));
+    CHECK(machine.run(20)==XTENSA_WAIT);
+    CHECK(machine.cpu(1).reg(1)==0x3ffe7da0);
+    CHECK(machine.read(0x3ffe7db4,4,value,false) && value==0x3ffe7e30);
+    CHECK(machine.read(0x3ffe3ea4,4,value,false) && value==0x11223344);
 #undef CHECK
     return checks;
 }

@@ -281,7 +281,7 @@ static int netstack_selftests_body() {
         cl.tick(1000000); cl.link_up(dev_mac); cl.tick(1000001);
         ncheck(!out2.empty() && S(F(out2.back(), 14 + 20 + 8 + 240), 0, 3) == NSB("\x35\x01\x01"), "DHCP DISCOVER sent once the link is up");
         cl.tick(1000000 + STATIC_FALLBACK_US + 1);
-        ncheck(cl.ip == str2ip("192.168.4.3") && cl.dhcp_state_ == "STATIC", "static fallback next to the device's address");
+        ncheck(cl.ip == str2ip("192.168.4.3") && cl.dhcp_state_ == "STATIC" && !cl.dhcp_bound(), "static fallback is not a DHCP lease");
         bool arp_seen = false, ping_seen = false;
         for (size_t i = out2.size() >= 2 ? out2.size() - 2 : 0; i < out2.size(); i++) {
             Bytes et = S(out2[i], 12, 14);
@@ -294,6 +294,40 @@ static int netstack_selftests_body() {
         ncheck(cl.ping_replies_ == 1 && any_log(logs2, "ping reply from 192.168.4.1"), "ping reply recognised");
     }
 
+    nsection("== HTTP response completion requires complete framing ==");
+    {
+        const Bytes status="HTTP/1.1 200 OK\r\n";
+        ncheck(!http_response_complete("HTTP/1.1 200 OK",true),"a status line alone is incomplete");
+        ncheck(!http_response_complete(status+"Content-Length: 2\r\n",true),"partial headers are incomplete");
+        ncheck(http_response_complete(status+"Content-Length: 2\r\n\r\nhi",false),"complete content length does not need FIN");
+        ncheck(!http_response_complete(status+"Content-Length: 2\r\n\r\nh",true),"FIN cannot complete a truncated declared body");
+        ncheck(!http_response_complete(status+"Content-Length: 2\r\n\r\nhi!",true),"extra bytes cannot satisfy a single response");
+        ncheck(!http_response_complete(status+"Content-Length: -1\r\n\r\n",true),"negative content length is invalid");
+        ncheck(!http_response_complete(status+"Content-Length : 100\r\n\r\nx",true),"whitespace before colon cannot hide a truncated declared body");
+        ncheck(!http_response_complete(status+"Content-Length: 18446744073709551616\r\n\r\n",true),"length overflow is rejected");
+        ncheck(!http_response_complete(status+"Content-Length: 0\r\nContent-Length: 1\r\n\r\n",true),"conflicting lengths are rejected");
+        ncheck(http_response_complete(status+"Content-Length: 0\r\nContent-Length: 0\r\n\r\n",false),"identical lengths are unambiguous");
+        ncheck(!http_response_complete(status+"\r\nhi",false),"idle close-delimited body is incomplete");
+        ncheck(http_response_complete(status+"\r\nhi",true),"FIN terminates a close-delimited body");
+        const Bytes lf="HTTP/1.1 302 OK\nLocation: /index\nConnection: close\n\n";
+        ncheck(http_response_complete(lf,true),"OpenBeken LF-only redirect is complete after FIN");
+        ncheck(!http_response_complete(lf,false),"LF-only redirect still requires connection close");
+        ncheck(http_response_complete("HTTP/1.1 200 OK\r\nContent-Length: 3\n\n\r\nx",false),"mixed header line endings preserve raw body length");
+        ncheck(!http_response_complete("HTTP/1.1 200 OK\nContent-Length: 3\n\nx",true),"LF headers do not hide a short declared body");
+        ncheck(!http_response_complete("HTTP/1.1 200 OK\nX: a\rb\n\n",true),"bare CR within a header is invalid");
+        ncheck(http_response_complete("HTTP/1.1 204 No Content\r\n\r\n",false),"204 has no body");
+        ncheck(!http_response_complete("HTTP/1.1 204 No Content\r\n\r\nx",true),"204 cannot carry body bytes");
+        ncheck(!http_response_complete("HTTP/1.1 204 No Content\r\nBad Name: x\r\n\r\n",true),"no-body status still validates headers");
+        ncheck(!http_response_complete("HTTP/1.1 100 Continue\r\n\r\n",true),"interim response is not final completion");
+        const Bytes chunked=status+"Transfer-Encoding: chunked\r\n\r\n";
+        ncheck(http_response_complete(chunked+"2\r\nhi\r\n0\r\n\r\n",false),"last chunk terminates chunked body");
+        ncheck(http_response_complete(chunked+"2;x=y\r\nhi\r\n0\r\nDigest: x\r\n\r\n",false),"chunk extensions and complete trailers preserve framing");
+        ncheck(!http_response_complete(chunked+"2\r\nh\r\n0\r\n\r\n",true),"truncated chunk rejected even with FIN");
+        ncheck(!http_response_complete(chunked+"2\r\nhi\r\n0\r\n",true),"missing trailer terminator rejected");
+        ncheck(!http_response_complete(chunked+"2\r\nhi\r\n0\r\nDigest: x\r\n",true),"partial trailer rejected");
+        ncheck(!http_response_complete(chunked+"2\r\nhi\r\n0\r\nDigest : x\r\n\r\n",true),"invalid trailer field name rejected");
+        ncheck(!http_response_complete(status+"Transfer-Encoding: chunked\r\nContent-Length: 0\r\n\r\n0\r\n\r\n",true),"ambiguous transfer encoding and content length rejected");
+    }
     nsection("== --net-http-get: our own request to the device ==");
     {
         StrList logs3; std::vector<Bytes> out3;
@@ -314,10 +348,18 @@ static int netstack_selftests_body() {
         hc.input(eth_frame(hc.mac_, dev_mac, ETH_IP, tcp_segment(hc.device_ip_, hc.ip, 80, cc->lport, 7001, cc->snd_nxt,
                                                                 TCP_ACK | TCP_PSH | TCP_FIN, 4096, reply)));
         hc.tick(1200000);
-        ncheck(hc.http_replies_.size() == 1 && hc.http_replies_[0].path == "/cm?cmnd=echo%20hi"
+        ncheck(hc.dhcp_bound(), "bound DHCP state is available to firmware acceptance");
+        ncheck(hc.http_replies_.size() == 1 && hc.http_replies_[0].complete && hc.http_replies_[0].path == "/cm?cmnd=echo%20hi"
                && hc.http_replies_[0].status == "HTTP/1.1 200 OK" && hc.http_replies_[0].body == "hi",
                "reply whose last segment also carries FIN is complete (FIN at seq + data length)");
         ncheck(any_log(logs3, "-> HTTP/1.1 200 OK, 2 byte body: hi"), "status and body logged");
+        TcpConn large(&hc,hc.ip,40001,hc.device_ip_,80,"client");
+        const Bytes head="HTTP/1.0 200 OK\r\n\r\n";
+        large.deliver(head+Bytes(65536-head.size(),'x'),1300000);
+        large.deliver("lost",1300001);large.fin_rcvd=true;
+        ncheck(large.captured.size()==65536 && large.capture_truncated,"HTTP capture remains bounded and records dropped bytes");
+        hc.report_http(&large,large.captured);
+        ncheck(!hc.http_replies_.back().complete,"truncated capture cannot qualify as a complete close-delimited response");
     }
 
     nsection("== offline HTTP responder: the device's HTTP client gets an answer ==");

@@ -4,6 +4,10 @@
 #include "wifipeer.h"
 #include "netstack.h"
 #include "wpa2.h"
+#include "wpa2_ccmp.h"
+#include "wpa2_tkip.h"
+#include "wifi_frame.h"
+#include "wpa2_supplicant.h"
 #include "beken/beken_crypto.h"
 #include <stdio.h>
 #include <string.h>
@@ -52,15 +56,6 @@ static void fc_fields(const Bytes &frame, int &ftype, int &subtype, u16 &fc) {
     fc = (u16)((u8)frame[0] | ((u8)frame[1] << 8));
     ftype = (fc >> 2) & 3; subtype = (fc >> 4) & 0xF;
 }
-static int hdr_len(u16 fc) {
-    int ftype = (fc >> 2) & 3, subtype = (fc >> 4) & 0xF;
-    int n = 24;
-    if (ftype == 2) { if ((fc & 0x0300) == 0x0300) n += 6; if (subtype & 0x8) n += 2; if (fc & 0x8000) n += 4; }
-    else if (ftype == 1) n = (subtype == 0x4 || subtype == 0x5 || subtype == 0x6 || subtype == 0x8 || subtype == 0x9 || subtype == 0xA || subtype == 0xB) ? 16 : 10;
-    else if (fc & 0x8000) n += 4;
-    return n;
-}
-
 /* ------------------------------------------------------------- Pcap80211 */
 Pcap80211::Pcap80211(const std::string &path) {
     f_ = pyc::py_open(path, "wb", 0); /* a UTF-8 path, as Python open() takes it */
@@ -78,6 +73,42 @@ bool Pcap80211::is_open() const { return f_ != 0; }
 /* ------------------------------------------------------------- WifiPeer::Impl */
 struct Bss { bool valid; Bytes bssid; std::string ssid; int channel; int caps; bool privacy; Bytes rsn; bool has_rsn; int bint; Bss() : valid(false) {} };
 struct Station { std::string state; int aid; bool encrypted; Station() : aid(0), encrypted(false) {} };
+/* Packet-number state belongs to a key, not a handshake message. Repeated
+ * authenticated EAPOL messages must never rewind it. All transmit priorities
+ * share one monotonic counter; receive priorities are tracked independently. */
+struct AirKey {
+    Bytes key;
+    unsigned index;
+    bool tkip;
+    u64 tx,rx[17];
+    AirKey():index(0),tkip(false),tx(0){for(unsigned i=0;i<17;++i)rx[i]=0;}
+    void install(const Bytes &next,unsigned id,u64 floor=0,bool use_tkip=false) {
+        if(key==next && tkip==use_tkip) {index=id;return;}
+        key=next;index=id;tkip=use_tkip;tx=0;for(unsigned i=0;i<17;++i)rx[i]=floor;
+    }
+    bool encrypt(const Bytes &plain,Bytes &wire) {
+        if(tx>=0xffffffffffffull)return false;
+        const bool ok=tkip ? key.size()==32 && wpa2_tkip::encrypt(key.substr(0,16),key.substr(16,8),plain,tx+1,index,wire) :
+            wpa2_ccmp::encrypt(key,plain,tx+1,index,wire);
+        if(!ok)return false;
+        ++tx;return true;
+    }
+    bool decrypt(const Bytes &wire,Bytes &plain) {
+        if(tkip) {
+            wpa2_tkip::Header header;
+            if(key.size()!=32 || !wpa2_tkip::inspect(wire,header) || header.key_id!=index)return false;
+            const unsigned priority=(u8(wire[0])&0x80)?header.priority:16;
+            if(header.packet_number<=rx[priority] ||
+               !wpa2_tkip::decrypt(key.substr(0,16),key.substr(16,8),wire,plain))return false;
+            rx[priority]=header.packet_number;return true;
+        }
+        wpa2_ccmp::Header header;
+        if(!wpa2_ccmp::inspect(wire,header) || header.key_id!=index)return false;
+        const unsigned priority=(u8(wire[0])&0x80)?header.priority:16;
+        if(header.packet_number<=rx[priority] || !wpa2_ccmp::decrypt(key,wire,plain))return false;
+        rx[priority]=header.packet_number;return true;
+    }
+};
 struct OutItem { u64 release_us; Bytes frame; int decr; };
 
 /* A real netstack::NetStack behind the WifiNet interface; owns the stack. */
@@ -108,6 +139,22 @@ struct WifiPeer::Impl {
     WifiPeer::NowFn nowfn; void *now_ctx;
     std::string passphrase; bool have_pass;
     std::map<Bytes, wpa2::Authenticator *> auth;
+    wpa2::Supplicant *supplicant;
+    bool air_encryption,ap_group_tkip;
+    AirKey sta_key,group_key;
+    std::map<Bytes,AirKey> ap_keys;
+    u64 encrypted_tx,encrypted_rx;
+    void reset_station_keys() {delete supplicant;supplicant=0;sta_key=AirKey();group_key=AirKey();}
+    void clear_security() {
+        reset_station_keys();ap_keys.clear();
+        for(std::map<Bytes,wpa2::Authenticator *>::iterator i=auth.begin();i!=auth.end();++i)delete i->second;
+        auth.clear();
+    }
+    bool protected_station() const {return bss.valid && bss.privacy;}
+    bool send_data(const Bytes &frame,AirKey &key) {
+        Bytes wire;if(!key.encrypt(frame,wire)){log("[WIFI] transmit cipher key/packet number unavailable");return false;}
+        ++encrypted_tx;send(wire);return true;
+    }
     std::string role, active_role; bool have_active;
     std::string ssid; bool have_ssid;
     int channel;
@@ -179,25 +226,36 @@ Bytes WifiPeer::Impl::data_frame(const Bytes &da, const Bytes &sa, const Bytes &
     return le16(fc) + le16(0) + a1 + a2 + a3 + le16(seqf()) + payload;
 }
 void WifiPeer::Impl::send_eth(const Bytes &eth) {
+    if(eth.size()<14)return;
     Bytes dst = eth.substr(0, 6), src = eth.substr(6, 6), etype = eth.substr(12, 2);
     Bytes payload = Bytes(LLC_SNAP, 6) + etype + eth.substr(14);
     if (active_role == "sta") {
         if (!bss.valid || sta_state != "RUN") return;
-        send(data_frame(dst, src, bss.bssid, payload, true));
+        const Bytes frame=data_frame(dst,src,bss.bssid,payload,true);
+        if(protected_station() && air_encryption)send_data(frame,sta_key);
+        else send(frame);
     } else if (active_role == "ap") {
         if (stations.empty() && !((u8)dst[0] & 1)) return;
-        send(data_frame(dst, src, ap_bssid, payload, false), decr_for(dst));
+        const Bytes frame=data_frame(dst,src,ap_bssid,payload,false);
+        if(have_pass && air_encryption) {
+            if(u8(dst[0])&1) {if(connected())send_data(frame,group_key);}
+            else {
+                std::map<Bytes,Station>::iterator station=stations.find(dst);
+                std::map<Bytes,AirKey>::iterator key=ap_keys.find(dst);
+                if(station!=stations.end() && station->second.encrypted && key!=ap_keys.end())send_data(frame,key->second);
+            }
+        } else send(frame,decr_for(dst));
     }
 }
 bool WifiPeer::Impl::connected() {
     if (active_role == "sta") return sta_state == "RUN";
-    if (active_role == "ap") { for (std::map<Bytes, Station>::iterator it = stations.begin(); it != stations.end(); ++it) if (it->second.state == "ASSOC") return true; return false; }
+    if (active_role == "ap") { for (std::map<Bytes, Station>::iterator it = stations.begin(); it != stations.end(); ++it) if (it->second.state == "ASSOC" && (!have_pass || it->second.encrypted)) return true; return false; }
     return false;
 }
 void WifiPeer::Impl::pick_role(const std::string &role_, const std::string &why) {
     if (role == "auto" && have_active && active_role != role_ && !connected()) {
         log("[WIFI] device changed role (" + why + ")");
-        have_active = false; active_role.clear(); bss = Bss(); sta_state = "SCAN"; stations.clear();
+        have_active = false; active_role.clear(); clear_security(); bss = Bss(); sta_state = "SCAN"; stations.clear();
     }
     if (!have_active) {
         have_active = true; active_role = role_;
@@ -232,7 +290,7 @@ void WifiPeer::Impl::sta_learn_bss(const Bytes &sa, const Bytes &bssid, const By
     int bint = rdle16(body, 8), caps = rdle16(body, 10);
     std::vector<IeEnt> ies = parse_ies(body.substr(12));
     Bytes ssidb; if (!ie_get(ies, IE_SSID, ssidb)) return;
-    std::string ssidv = utf8_replace(ssidb);   /* ssid.decode("utf-8", "replace") */
+    const std::string &ssidv = ssidb; // SSID is an opaque octet string, including for PMK derivation.
     Bytes ch, rsn; ie_get(ies, IE_DS, ch); bool has_rsn = ie_get(ies, IE_RSN, rsn);
     if (have_ssid && ssidv != ssid) return;
     if (!bss.valid) {
@@ -240,13 +298,18 @@ void WifiPeer::Impl::sta_learn_bss(const Bytes &sa, const Bytes &bssid, const By
         bss.valid = true; bss.bssid = bssid; bss.ssid = ssidv; bss.channel = !ch.empty() ? (u8)ch[0] : channel;
         bss.caps = caps; bss.privacy = (caps & 0x10) != 0; bss.rsn = rsn; bss.has_rsn = has_rsn; bss.bint = bint;
         log(strf("[WIFI] found BSS '%s' %s ch %d%s", ssidv.c_str(), mac2str(bssid).c_str(), bss.channel, bss.privacy ? " (privacy)" : " (open)"));
-        if (bss.privacy) log("[WIFI] the device's AP requires a cipher; this peer only joins open networks");
-        else { sta_state = "AUTH"; sta_next_us = now() + 50000; }
+        if(bss.privacy) {
+            if(!have_pass || !has_rsn) {log("[WIFI] protected AP requires a WPA2-PSK passphrase and RSN");return;}
+            const Bytes ap_rsn=ie(IE_RSN,rsn);
+            reset_station_keys();supplicant=new wpa2::Supplicant(passphrase,ssidv,bssid,mac,0,&ap_rsn);
+            if(!supplicant->valid()) {log("[WIFI] "+supplicant->error());return;}
+        }
+        sta_state = "AUTH"; sta_next_us = now() + 50000;
     }
 }
 void WifiPeer::Impl::sta_mgmt(int subtype, const Bytes &da, const Bytes &sa, const Bytes &bssid, const Bytes &body) {
     (void)sa;
-    if (!bss.valid || da != mac) return;
+    if (!bss.valid || da != mac || sa!=bss.bssid || bssid!=bss.bssid) return;
     if (subtype == MGMT_AUTH && body.size() >= 6) {
         int seqn = rdle16(body, 2), status = rdle16(body, 4);
         if (seqn == 2 && status == 0 && sta_state == "AUTH") {
@@ -256,21 +319,23 @@ void WifiPeer::Impl::sta_mgmt(int subtype, const Bytes &da, const Bytes &sa, con
     } else if (subtype == MGMT_ASSOC_RESP && body.size() >= 6) {
         int status = rdle16(body, 2), aidv = rdle16(body, 4);
         if (status == 0 && sta_state == "ASSOC") {
-            aid = aidv & 0x3FFF; sta_state = "RUN";
+            aid = aidv & 0x3FFF; sta_state = bss.privacy?"KEY":"RUN";
             log(strf("[WIFI] associated with '%s' (AID %d)", bss.ssid.c_str(), aid));
             events.push_back(std::make_pair(std::string("assoc"), now()));
-            if (net) net->link_up(bss.bssid);
+            if (net && !bss.privacy) net->link_up(bss.bssid);
         } else if (status) { log(strf("[WIFI] association refused, status %d", status)); sta_state = "AUTH"; sta_next_us = now() + 2000000; }
     } else if (subtype == MGMT_DEAUTH || subtype == MGMT_DISASSOC) {
         int reason = body.size() >= 2 ? rdle16(body, 0) : 0;
         log(strf("[WIFI] %s from the device, reason %d", subtype == MGMT_DEAUTH ? "deauthenticated" : "disassociated", reason));
-        sta_state = "AUTH"; sta_next_us = now() + 1000000;
+        reset_station_keys();bss=Bss();sta_state="SCAN";sta_next_us=now()+1000000;
+        outq.clear();if(net)net->device_reset(now());
     }
 }
 void WifiPeer::Impl::sta_auth() { Bytes body = le16(0) + le16(1) + le16(0); send(mgmt(MGMT_AUTH, bss.bssid, mac, bss.bssid, body)); }
 void WifiPeer::Impl::sta_assoc() {
-    u16 caps = 0x0421;
+    u16 caps = 0x0421 | (bss.privacy?wpa2::CAP_PRIVACY:0);
     Bytes body = le16(caps) + le16(10) + ie(IE_SSID, Bytes(bss.ssid)) + ie(IE_RATES, Bytes(RATES_BG, 8)) + ie(IE_EXT_RATES, Bytes(EXT_RATES_BG, 4));
+    if(bss.privacy && supplicant)body+=supplicant->association_rsn();
     send(mgmt(MGMT_ASSOC_REQ, bss.bssid, mac, bss.bssid, body));
 }
 void WifiPeer::Impl::sta_probe() {
@@ -286,15 +351,44 @@ void WifiPeer::Impl::eapol_to(const Bytes &sta, const Bytes &payload) {
     Bytes body = Bytes(LLC_SNAP, 6);
     body += (char)((wpa2::ETH_EAPOL >> 8) & 0xFF); body += (char)(wpa2::ETH_EAPOL & 0xFF);
     body += payload;
-    send(data_frame(sta, mac, ap_bssid, body, false));
+    if(active_role=="sta")send(data_frame(bss.bssid,mac,bss.bssid,body,true));
+    else send(data_frame(sta,mac,ap_bssid,body,false));
 }
 void WifiPeer::Impl::start_handshake(const Bytes &sta) {
-    wpa2::Authenticator *a = new wpa2::Authenticator(passphrase, have_ssid ? ssid : std::string("BekenSim"), ap_bssid, sta, 0, 0, logfn, log_ctx);
+    delete auth[sta];ap_keys.erase(sta);stations[sta].encrypted=false;
+    const Bytes *gtk=group_key.key.empty()?0:&group_key.key;
+    wpa2::Authenticator *a = new wpa2::Authenticator(passphrase, have_ssid ? ssid : std::string("BekenSim"), ap_bssid, sta, 0, gtk, logfn, log_ctx,ap_group_tkip,group_key.tx);
     auth[sta] = a;
+    const Bytes first=a->start();
+    if(first.empty()) {log("[WIFI] invalid WPA2 passphrase, PSK or SSID");return;}
+    group_key.install(a->gtk,1,0,ap_group_tkip);
     log("[WIFI] station " + mac2str(sta) + " associated to a protected network; starting the four-way handshake");
-    eapol_to(sta, a->start());
+    eapol_to(sta, first);
 }
 bool WifiPeer::Impl::on_eapol(const Bytes &sta, const Bytes &payload) {
+    if(active_role=="sta") {
+        if(!supplicant || (sta_state!="KEY" && sta_state!="RUN"))return false;
+        bool reply_ready=false;const bool was_established=supplicant->established();
+        const Bytes reply=supplicant->on_message(payload,reply_ready);
+        if(!supplicant->error().empty())log("[WIFI] "+supplicant->error());
+        if(!reply_ready)return false;
+        if(supplicant->established()) {
+            sta_key.install(supplicant->tk(),0);
+            u64 floor=0;const Bytes &rsc=supplicant->gtk_rsc();
+            for(unsigned i=0;i<6 && i<rsc.size();++i)floor|=u64(u8(rsc[i]))<<(8*i);
+            group_key.install(supplicant->gtk(),supplicant->gtk_index(),floor,supplicant->group_tkip());
+        }
+        if(was_established && air_encryption) {
+            const Bytes body=Bytes(LLC_SNAP,6)+Bytes("\x88\x8e",2)+reply;
+            send_data(data_frame(bss.bssid,mac,bss.bssid,body,true),sta_key);
+        } else eapol_to(sta,reply);
+        if(supplicant->established() && sta_state!="RUN") {
+            sta_state="RUN";events.push_back(std::make_pair(std::string("encrypted"),now()));
+            log("[WIFI] station completed the WPA2 four-way handshake");
+            if(net)net->link_up(bss.bssid);
+        }
+        return true;
+    }
     std::map<Bytes, wpa2::Authenticator *>::iterator it = auth.find(sta);
     if (it == auth.end()) return false;
     wpa2::Authenticator *a = it->second;
@@ -303,7 +397,7 @@ bool WifiPeer::Impl::on_eapol(const Bytes &sta, const Bytes &payload) {
     if (has_reply) eapol_to(sta, reply);
     std::map<Bytes, Station>::iterator st = stations.find(sta);
     if (a->done && st != stations.end() && !st->second.encrypted) {
-        st->second.encrypted = true;
+        ap_keys[sta].install(a->tk,0);st->second.encrypted = true;
         log("[WIFI] station " + mac2str(sta) + " completed the four-way handshake; the link is encrypted and open for traffic");
         events.push_back(std::make_pair(std::string("encrypted"), now()));
         if (net) net->link_up(sta);
@@ -321,7 +415,7 @@ Bytes WifiPeer::Impl::ap_ies(bool probe) {
     Bytes ies = ie(IE_SSID, Bytes(have_ssid ? ssid : std::string("BekenSim"))) + ie(IE_RATES, Bytes(RATES_BG, 8)) + ie(IE_DS, Bytes(1, (char)channel));
     if (!probe) ies += ie(IE_TIM, Bytes("\x00\x01\x00\x00", 4));
     ies += ie(IE_ERP, Bytes("\x00", 1)) + ie(IE_EXT_RATES, Bytes(EXT_RATES_BG, 4));
-    if (have_pass) ies += ie(IE_RSN, wpa2::RSN_IE_BODY());
+    if (have_pass) ies += wpa2::group_rsn_ie(ap_group_tkip);
     return ies;
 }
 u64 WifiPeer::Impl::ap_tsf(u64 nowv) { if (!tsf_start_valid) { tsf_start = nowv; tsf_start_valid = true; } return nowv - tsf_start; }
@@ -371,10 +465,10 @@ void WifiPeer::Impl::ap_mgmt(int subtype, const Bytes &da, const Bytes &sa, cons
         if (sit == stations.end()) { send(mgmt(MGMT_DEAUTH, sa, ap_bssid, ap_bssid, le16(7))); return; }
         std::vector<IeEnt> ies = parse_ies(body.substr(4));
         Bytes wantb, rsn; ie_get(ies, IE_SSID, wantb); bool has_rsn = ie_get(ies, IE_RSN, rsn);
-        int status = 0;
+        int status = have_ssid && wantb!=Bytes(ssid)?1:0;
         /* Python formats self.ssid with %s, so an unset SSID logs as 'None' */
         std::string ssid_s = have_ssid ? ssid : std::string("None");
-        if (have_pass) { if (!has_rsn) { log(strf("[WIFI] station %s asks to join '%s' unprotected, but this network is protected", mac2str(sa).c_str(), ssid_s.c_str())); status = 40; } }
+        if (have_pass) { if (!has_rsn || wpa2::station_rsn_ie(ie(IE_RSN,rsn))!=wpa2::group_rsn_ie(ap_group_tkip)) { log(strf("[WIFI] station %s offers incompatible WPA2 parameters for '%s'", mac2str(sa).c_str(), ssid_s.c_str())); status = 40; } }
         else if (has_rsn) { log("[WIFI] station " + mac2str(sa) + " offers RSN (a cipher) in its association; this open BSS cannot take it"); status = 40; }
         sit->second.aid = next_aid; next_aid++;
         sit->second.state = status == 0 ? "ASSOC" : "AUTH";
@@ -388,7 +482,7 @@ void WifiPeer::Impl::ap_mgmt(int subtype, const Bytes &da, const Bytes &sa, cons
         }
     } else if (subtype == MGMT_DEAUTH || subtype == MGMT_DISASSOC) {
         std::map<Bytes, Station>::iterator sit = stations.find(sa);
-        if (sit != stations.end()) { int reason = body.size() >= 2 ? rdle16(body, 0) : 0; log(strf("[WIFI] station %s left (%s, reason %d)", mac2str(sa).c_str(), subtype == MGMT_DEAUTH ? "deauth" : "disassoc", reason)); stations.erase(sit); }
+        if (sit != stations.end()) { int reason = body.size() >= 2 ? rdle16(body, 0) : 0; log(strf("[WIFI] station %s left (%s, reason %d)", mac2str(sa).c_str(), subtype == MGMT_DEAUTH ? "deauth" : "disassoc", reason)); stations.erase(sit);delete auth[sa];auth.erase(sa);ap_keys.erase(sa); }
     } else if (subtype == MGMT_ACTION && !body.empty()) {
         if ((u8)body[0] == 3 && body.size() > 1 && (u8)body[1] == 0) {
             int token = body.size() > 2 ? (u8)body[2] : 0;
@@ -402,29 +496,39 @@ void WifiPeer::Impl::ap_tick(u64 nowv) {
     /* Python ints: a clock behind the last beacon is a negative gap, not a huge one */
     if (!last_beacon_valid || (nowv >= last_beacon_us && nowv - last_beacon_us >= (u64)BEACON_INTERVAL_TU * TU_US)) { last_beacon_valid = true; last_beacon_us = nowv; ap_beacon(nowv); }
 }
-void WifiPeer::Impl::on_data(int subtype, u16 fc, const Bytes &frame) {
-    if (subtype & 0x4) return;
-    int hl = hdr_len(fc);
-    if ((int)frame.size() < hl + 8) return;
-    bool to_ds = (fc & FC_TODS) != 0, from_ds = (fc & FC_FROMDS) != 0;
-    Bytes a1 = frame.substr(4, 6), a2 = frame.substr(10, 6), a3 = frame.substr(16, 6);
-    Bytes sa, da;
-    if (active_role == "ap") {
-        if (!to_ds) return;
-        sa = a2; da = a3;
-        std::map<Bytes, Station>::iterator sit = stations.find(a2);
-        if (sit == stations.end() || sit->second.state != "ASSOC") return;
-    } else if (active_role == "sta") {
-        if (!from_ds) return;
-        da = a1; sa = a3;
-        if (da != mac && !((u8)da[0] & 1)) return;
+void WifiPeer::Impl::on_data(int subtype,u16 fc,const Bytes &wire) {
+    if(subtype&4)return;
+    unsigned hl=0,priority=0;bool management=false;
+    if(!wifi_frame::layout(wire,hl,priority,management) || management || wire.size()<hl+8)return;
+    const bool to_ds=(fc&FC_TODS)!=0,from_ds=(fc&FC_FROMDS)!=0;
+    const Bytes a1=wire.substr(4,6),a2=wire.substr(10,6),a3=wire.substr(16,6);
+    Bytes sa,da;bool secured=false,established=false;AirKey *key=0;
+    if(active_role=="ap") {
+        if(!to_ds || from_ds || a1!=ap_bssid)return;
+        sa=a2;da=a3;
+        std::map<Bytes,Station>::iterator station=stations.find(a2);
+        if(station==stations.end() || station->second.state!="ASSOC")return;
+        secured=have_pass;established=station->second.encrypted;
+        std::map<Bytes,AirKey>::iterator found=ap_keys.find(a2);
+        if(found!=ap_keys.end())key=&found->second;
+    } else if(active_role=="sta") {
+        if(!from_ds || to_ds || !bss.valid || a2!=bss.bssid)return;
+        da=a1;sa=a3;if(da!=mac && !(u8(da[0])&1))return;
+        secured=bss.privacy;established=sta_state=="RUN";
+        key=(u8(da[0])&1)?&group_key:&sta_key;
     } else return;
-    Bytes body = frame.substr(hl);
-    if (body.substr(0, 6) != Bytes(LLC_SNAP, 6)) return;
-    Bytes etype = body.substr(6, 2);
-    if (active_role == "ap" && have_pass && rdbe16_etype(etype) == wpa2::ETH_EAPOL) { on_eapol(sa, body.substr(8)); return; }
-    Bytes eth = da + sa + etype + body.substr(8);
-    if (net) net->input(eth);
+    if((fc&0x4000) && !secured)return;
+    Bytes plain;
+    if(air_encryption && (fc&0x4000)) {
+        if(!secured || !established || !key || !key->decrypt(wire,plain))return;
+        ++encrypted_rx;
+    } else plain=wire;
+    const Bytes body=plain.substr(hl);
+    if(body.size()<8 || body.substr(0,6)!=Bytes(LLC_SNAP,6))return;
+    const Bytes etype=body.substr(6,2);
+    if(secured && rdbe16_etype(etype)==wpa2::ETH_EAPOL) {on_eapol(sa,body.substr(8));return;}
+    if(secured && (!established || (air_encryption && !(fc&0x4000))))return;
+    if(net)net->input(da+sa+etype+body.substr(8));
 }
 
 /* ------------------------------------------------------------- WifiPeer */
@@ -453,6 +557,7 @@ void WifiPeer::init(const Bytes &mac, WifiNet *wnet, bool own_wnet, InjectFn inj
     d = new Impl();
     d->mac = mac; d->net = wnet; d->own_net = own_wnet;
     d->stats_tx = 0; d->stats_rx = 0;
+    d->supplicant=0;d->air_encryption=d->ap_group_tkip=false;d->encrypted_tx=d->encrypted_rx=0;
     d->inject = inject; d->inject_ctx = inject_ctx;
     d->logfn = log; d->log_ctx = log_ctx;
     d->nowfn = now_us; d->now_ctx = now_ctx;
@@ -473,7 +578,7 @@ void WifiPeer::init(const Bytes &mac, WifiNet *wnet, bool own_wnet, InjectFn inj
 }
 WifiPeer::~WifiPeer() {
     if (d) {
-        for (std::map<Bytes, wpa2::Authenticator *>::iterator it = d->auth.begin(); it != d->auth.end(); ++it) delete it->second;
+        d->clear_security();
         if (d->own_pcap && d->pcap) delete d->pcap;
         if (d->own_net) delete d->net;   /* the peer owns the IP stack handed to it */
         delete d;
@@ -487,6 +592,33 @@ void WifiPeer::on_device_tx(const Bytes &frame) {
     if (ftype == 0) d->on_mgmt(subtype, fc, frame);
     else if (ftype == 2) d->on_data(subtype, fc, frame);
 }
+bool WifiPeer::acknowledges(const Bytes &frame) const {
+    if (!d->have_active || frame.size() < 10 || (u8(frame[0]) & 3) || (u8(frame[4]) & 1)) return false;
+    const unsigned type = (u8(frame[0]) >> 2) & 3, subtype = u8(frame[0]) >> 4;
+    if (type == 3 || (type == 1 && (subtype == 12 || subtype == 13))) return false;
+    if (frame.size() < (type == 1 ? 16u : 24u)) return false;
+    if (type == 2 && (subtype & 8)) {
+        const unsigned qos = (u8(frame[1]) & 3) == 3 ? 30 : 24;
+        if (frame.size() < qos + 2 || (u8(frame[qos]) & 0x60)) return false;
+    }
+    const Bytes destination = frame.substr(4, 6);
+    return destination == (d->active_role == "ap" ? d->ap_bssid : d->mac);
+}
+unsigned WifiPeer::channel() const {
+    return d->have_active && d->active_role == "sta" && d->bss.valid ?
+        unsigned(d->bss.channel) : unsigned(d->channel);
+}
+bool WifiPeer::connected() const { return d->connected(); }
+bool WifiPeer::set_air_encryption(bool enabled) {
+    if(d->stats_tx || d->stats_rx)return false;
+    d->air_encryption=enabled;return true;
+}
+bool WifiPeer::set_ap_group_tkip(bool enabled) {
+    if(d->stats_tx || d->stats_rx || (enabled && (!d->have_pass || d->role=="sta")))return false;
+    d->ap_group_tkip=enabled;return true;
+}
+u64 WifiPeer::encrypted_tx() const {return d->encrypted_tx;}
+u64 WifiPeer::encrypted_rx() const {return d->encrypted_rx;}
 void WifiPeer::send_eth(const Bytes &eth) { d->send_eth(eth); }
 u64 WifiPeer::stats_tx() const { return d->stats_tx; }
 u64 WifiPeer::stats_rx() const { return d->stats_rx; }
@@ -523,8 +655,7 @@ void WifiPeer::device_reset(bool have_now, u64 now_us) {
     /* Forget the rebooted radio endpoint while retaining this peer/AP. */
     u64 now = have_now ? now_us : d->now();
     d->outq.clear();
-    for (std::map<Bytes, wpa2::Authenticator *>::iterator it = d->auth.begin(); it != d->auth.end(); ++it) delete it->second;
-    d->auth.clear();
+    d->clear_security();
     d->bss = Bss(); d->sta_state = "SCAN"; d->sta_next_us = now; d->sta_tries = 0; d->aid = 0;
     d->stations.clear(); d->next_aid = 1; d->last_beacon_valid = false;
     if (d->role != "auto") { d->have_active = true; d->active_role = d->role; }
@@ -611,10 +742,15 @@ int wifipeer_selftests() {
     p.on_device_tx(beacon);
     WPCHECK(P->have_active && P->active_role == "sta" && P->bss.valid && P->bss.ssid == "OpenBK7231T_8C000000",
             "beacon -> peer becomes a station, BSS learned");
+    WPCHECK(!p.acknowledges(beacon), "broadcast beacons are never MAC acknowledged");
     clock = 100000;
     p.tick();
     WPCHECK(st_last_is(sent, MGMT_AUTH), "authentication request sent");
     Bytes auth_ok = P->mgmt(MGMT_AUTH, P->mac, dev, dev, st_h3(0, 2, 0));
+    WPCHECK(p.acknowledges(auth_ok), "unicast authentication to the peer is MAC acknowledged");
+    Bytes other_receiver = auth_ok; other_receiver.replace(4, 6, dev);
+    WPCHECK(!p.acknowledges(other_receiver), "a frame addressed to another receiver is not acknowledged");
+    WPCHECK(!p.acknowledges(auth_ok.substr(0, 16)), "truncated management frame is not acknowledged");
     p.on_device_tx(auth_ok);
     WPCHECK(st_last_is(sent, MGMT_ASSOC_REQ) && P->sta_state == "ASSOC", "auth response -> association request");
     Bytes assoc_ok = P->mgmt(MGMT_ASSOC_RESP, P->mac, dev, dev, st_h3(0x0421, 0, 0xC001));
@@ -638,10 +774,18 @@ int wifipeer_selftests() {
     FakeNet net2, net_t, net_t2, net_r;
     WifiPeer q(st_mac("02:00:00:00:00:02"), &net2, st_inject, &sent2, 0, 0, "auto", "", 1, "", st_now, &clock, 0, "");
     WifiPeer::Impl *Q = q.d;
+    WPCHECK(!q.acknowledges(auth_ok), "a peer without an active radio role does not acknowledge frames");
     Bytes probe = Q->mgmt(MGMT_PROBE_REQ, BC, dev, BC, ie(IE_SSID, Bytes("HomeNet")) + ie(IE_RATES, RATES));
     q.on_device_tx(probe);
     WPCHECK(Q->active_role == "ap" && Q->have_ssid && Q->ssid == "HomeNet",
             "probe request -> peer becomes an AP and adopts the SSID");
+    WPCHECK(q.acknowledges(Q->mgmt(MGMT_AUTH, Q->ap_bssid, dev, Q->ap_bssid, st_h3(0, 1, 0))),
+            "AP peer acknowledges unicast management before association");
+    Bytes no_ack = Q->data_frame(Q->ap_bssid, dev, Q->ap_bssid, Bytes(2, '\0'), true);
+    no_ack[0] = char(0x88); no_ack[24] = char(0x20);
+    WPCHECK(!q.acknowledges(no_ack), "QoS no-ACK policy suppresses peer acknowledgement");
+    no_ack[24] = 0;
+    WPCHECK(q.acknowledges(no_ack), "QoS normal-ACK policy uses the receiver address");
     WifiPeer t(st_mac("02:00:00:00:00:03"), &net_t, st_inject, &sent3, 0, 0, "auto", "", 1, "", st_now, &clock, 0, "");
     t.on_device_tx(t.d->mgmt(MGMT_PROBE_REQ, BC, dev, BC, ie(IE_SSID, Bytes("tuya_mdev_test1")) + ie(IE_RATES, RATES)));
     WPCHECK(!t.d->have_ssid && sent3.empty(), "Tuya factory-test SSID is not adopted or answered by default");
@@ -655,6 +799,7 @@ int wifipeer_selftests() {
                              + ie(IE_SSID, Bytes("SmartLife-E9FF")) + ie(IE_RATES, RATES) + ie(IE_DS, Bytes("\x06", 1))));
     WPCHECK(r.d->active_role == "sta" && r.d->bss.valid && r.d->bss.ssid == "SmartLife-E9FF",
             "auto: the device raising its own AP afterwards flips the peer to station and it finds the BSS");
+    WPCHECK(r.channel() == 6 && q.channel() == 1, "peer channel follows its selected BSS or configured AP");
     WPCHECK(st_last_is(sent2, MGMT_PROBE_RESP), "probe response sent");
     q.on_device_tx(Q->mgmt(MGMT_AUTH, Q->mac, dev, Q->mac, st_h3(0, 1, 0)));
     {
@@ -787,6 +932,90 @@ int wifipeer_selftests() {
         if (resp) for (size_t i = 0; i < got2.size(); i++) if (got2[i] == resp->b) in_got = true;
         WPCHECK(resp && resp->t == 1503000 && in_got,
                 "the peer's reply is recorded as delivered, stamped when the device received it (after the latency)");
+    }
+
+    printf("== WPA2 station/AP: real CCMP, replay rejection and group traffic ==\n");
+    for(unsigned group_tkip=0;group_tkip<2;++group_tkip) {
+        FakeNet client_net,server_net;std::vector<Bytes> uplink,downlink;
+        const Bytes client=st_mac("02:00:00:00:01:01"),server=st_mac("02:00:00:00:01:02");
+        const Bytes protected_ssid("Protected\xff\0",11);
+        const Bytes raw_key=hexstr(wpa2::pmk("public-test-key",protected_ssid));
+        WifiPeer client_peer(client,&client_net,st_inject,&uplink,0,0,"sta",protected_ssid,1,"",st_now,&clock,0,raw_key);
+        WifiPeer server_peer(server,&server_net,st_inject,&downlink,0,0,"ap",protected_ssid,1,"",st_now,&clock,0,"public-test-key");
+        WPCHECK(client_peer.set_air_encryption(true) && server_peer.set_air_encryption(true),"CCMP air mode enabled before association");
+        WPCHECK(server_peer.set_ap_group_tkip(group_tkip!=0),"AP group cipher configured before association");
+        WPCHECK(!client_peer.set_ap_group_tkip(true),"station group cipher follows its AP");
+        server_peer.tick();
+        client_peer.on_device_tx(downlink.back());downlink.clear();
+        WPCHECK(client_peer.d->supplicant && client_peer.d->supplicant->valid(),"protected beacon creates a valid station handshake");
+        clock+=100000;client_peer.tick();
+        size_t up_cursor=0,down_cursor=0;
+        for(unsigned pass=0;pass<16;++pass) {
+            while(up_cursor<uplink.size())server_peer.on_device_tx(uplink[up_cursor++]);
+            while(down_cursor<downlink.size())client_peer.on_device_tx(downlink[down_cursor++]);
+        }
+        WPCHECK(client_peer.connected() && server_peer.connected() && client_net.up_set && server_net.up_set,
+            "raw-PSK station and passphrase AP handshake preserves every SSID octet before link-up");
+        WPCHECK(client_peer.d->supplicant->group_tkip()==bool(group_tkip) &&
+            client_peer.d->group_key.key.size()==(group_tkip?32u:16u) &&
+            client_peer.d->group_key.key==server_peer.d->group_key.key,
+            "authenticated handshake installs the advertised group cipher and complete GTK");
+        WPCHECK(!server_peer.set_ap_group_tkip(!group_tkip),"AP group cipher cannot change during a connection");
+        WPCHECK(!client_peer.set_air_encryption(false),"air contract cannot change after traffic begins");
+        const Bytes payload=server+client+Bytes("\x08\x00",2)+Bytes("encrypted payload");
+        client_peer.send_eth(payload);const Bytes encrypted=uplink.back();
+        WPCHECK((u8(encrypted[1])&0x40) && encrypted.substr(24,6)!=SNAP && encrypted.size()==24+8+8+17+8,
+            "station emits Protected frame with CCMP IV and authenticated ciphertext");
+        server_peer.on_device_tx(encrypted);
+        WPCHECK(server_net.frames.size()==1 && server_net.frames.back()==payload && client_peer.encrypted_tx()==1 && server_peer.encrypted_rx()==1,
+            "authenticated CCMP frame reaches AP Ethernet unchanged");
+        server_peer.on_device_tx(encrypted);
+        WPCHECK(server_net.frames.size()==1,"duplicate packet number is rejected");
+        client_peer.send_eth(payload);const Bytes fresh=uplink.back();Bytes corrupt=fresh;corrupt[corrupt.size()-1]^=1;
+        server_peer.on_device_tx(corrupt);
+        WPCHECK(server_net.frames.size()==1,"invalid CCMP MIC is rejected without delivering plaintext");
+        server_peer.on_device_tx(fresh);
+        WPCHECK(server_net.frames.size()==2,"failed authentication does not consume the valid packet number");
+        const Bytes plain=client_peer.d->data_frame(server,client,server,SNAP+Bytes("\x08\x00",2)+Bytes("cleartext"),true);
+        server_peer.on_device_tx(plain);
+        WPCHECK(server_net.frames.size()==2,"protected association rejects unencrypted data");
+        const Bytes reply=client+server+Bytes("\x08\x06",2)+Bytes("unicast");
+        server_peer.send_eth(reply);client_peer.on_device_tx(downlink.back());
+        WPCHECK(client_net.frames.size()==1 && client_net.frames.back()==reply && client_peer.encrypted_rx()==1,"AP pairwise CCMP decrypts at station");
+        const Bytes group=BC+server+Bytes("\x08\x06",2)+Bytes("broadcast");
+        server_peer.send_eth(group);const Bytes group_wire=downlink.back();client_peer.on_device_tx(group_wire);
+        WPCHECK(client_net.frames.size()==2 && client_net.frames.back()==group && ((u8(group_wire[27])>>6)&3)==1,
+            "GTK-protected broadcast uses negotiated group key ID");
+        client_peer.on_device_tx(group_wire);
+        WPCHECK(client_net.frames.size()==2,"group replay window is independent and rejects duplicates");
+        Bytes wrong_bssid=downlink.back();wrong_bssid[10]^=2;client_peer.on_device_tx(wrong_bssid);
+        WPCHECK(client_net.frames.size()==2,"traffic from another BSSID cannot enter the secured link");
+        const Bytes legacy_gtk=Bytes(16,'T')+Bytes(8,'M')+Bytes(8,'R');
+        client_peer.d->group_key.install(legacy_gtk,2,0,true);
+        server_peer.d->group_key.install(legacy_gtk,2,0,true);
+        server_peer.send_eth(group);const Bytes tkip_group=downlink.back();client_peer.on_device_tx(tkip_group);
+        WPCHECK(client_net.frames.size()==3 && client_net.frames.back()==group && ((u8(tkip_group[27])>>6)&3)==2,
+            "mixed-cipher link decrypts TKIP GTK broadcast independently of CCMP unicast");
+        client_peer.on_device_tx(tkip_group);
+        WPCHECK(client_net.frames.size()==3,"TKIP group replay is rejected");
+        server_peer.send_eth(group);const Bytes next_tkip=downlink.back();corrupt=next_tkip;corrupt[corrupt.size()-5]^=1;
+        client_peer.on_device_tx(corrupt);
+        WPCHECK(client_net.frames.size()==3,"TKIP integrity failure cannot reach Ethernet or consume TSC");
+        client_peer.on_device_tx(next_tkip);
+        WPCHECK(client_net.frames.size()==4 && client_net.frames.back()==group,"valid TKIP retransmission survives prior corruption");
+        client_peer.d->group_key.install(legacy_gtk,3,0,true);Bytes reindexed=next_tkip;reindexed[27]=char(0xe0);
+        client_peer.on_device_tx(reindexed);
+        WPCHECK(client_net.frames.size()==4,"moving identical GTK to another index does not rewind its replay window");
+        server_peer.send_eth(reply);client_peer.on_device_tx(downlink.back());
+        WPCHECK(client_net.frames.size()==5 && client_net.frames.back()==reply,"CCMP pairwise traffic continues after TKIP group traffic");
+        Bytes ordered=server_peer.d->data_frame(client,server,server,SNAP+Bytes("\x08\x06",2)+Bytes("ordered"),false);
+        ordered[1]|=char(0x80);server_peer.d->send_data(ordered,server_peer.d->ap_keys[client]);
+        client_peer.on_device_tx(downlink.back());
+        WPCHECK(client_net.frames.size()==6 && client_net.frames.back()==client+server+Bytes("\x08\x06",2)+Bytes("ordered"),
+            "non-QoS Order bit does not invent an HT Control field or shift the LLC payload");
+        client_peer.device_reset(true,clock);
+        WPCHECK(!client_peer.connected() && !client_peer.d->supplicant && client_peer.d->sta_key.key.empty() && client_peer.d->group_key.key.empty(),
+            "radio reset discards station keys, association and packet-number state");
     }
 
     printf("\nAll %d Wi-Fi peer self-tests passed.\n", g_wp_checks);

@@ -23,6 +23,8 @@ static const u8 SBOX[256] = {
 static u8 INV_SBOX[256];
 static const u8 RCON[11] = {0x00,0x01,0x02,0x04,0x08,0x10,0x20,0x40,0x80,0x1b,0x36};
 
+u8 aes_substitute(u8 value) { return SBOX[value]; }
+
 static u8 xtime(u8 x) { return (u8)((x << 1) ^ ((x & 0x80) ? 0x1b : 0)); }
 static u8 gmul(u8 a, u8 b)
 {
@@ -331,56 +333,51 @@ bool aes_gcm_decrypt(const Bytes &key, const Bytes &nonce, const Bytes &aad,
 /* =================================================================== SHA-1 */
 static u32 rol32(u32 v, int n) { return (v << n) | (v >> (32 - n)); }
 
+void sha1_compress(u32 h[5], const u8 block[64])
+{
+    u32 w[80];
+    for (int i = 0; i < 16; i++)
+        w[i] = rd32be(block + i * 4);
+    for (int i = 16; i < 80; i++)
+        w[i] = rol32(w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16], 1);
+    u32 a = h[0], b = h[1], c = h[2], d = h[3], e = h[4];
+    for (int i = 0; i < 80; i++) {
+        u32 f, k;
+        if (i < 20) {
+            f = (b & c) | (~b & d);
+            k = 0x5A827999;
+        } else if (i < 40) {
+            f = b ^ c ^ d;
+            k = 0x6ED9EBA1;
+        } else if (i < 60) {
+            f = (b & c) | (b & d) | (c & d);
+            k = 0x8F1BBCDC;
+        } else {
+            f = b ^ c ^ d;
+            k = 0xCA62C1D6;
+        }
+        u32 t = rol32(a, 5) + f + e + k + w[i];
+        e = d;
+        d = c;
+        c = rol32(b, 30);
+        b = a;
+        a = t;
+    }
+    h[0] += a; h[1] += b; h[2] += c; h[3] += d; h[4] += e;
+}
+
 Bytes sha1(const Bytes &data)
 {
-    u32 h0 = 0x67452301, h1 = 0xEFCDAB89, h2 = 0x98BADCFE, h3 = 0x10325476, h4 = 0xC3D2E1F0;
+    u32 h[]={0x67452301,0xEFCDAB89,0x98BADCFE,0x10325476,0xC3D2E1F0};
     Bytes msg = data;
     u64 ml = (u64)data.size() * 8;
     msg += (char)0x80;
-    while (msg.size() % 64 != 56)
-        msg += '\0';
+    while (msg.size() % 64 != 56) msg += '\0';
     msg += p64be(ml);
-    for (size_t off = 0; off < msg.size(); off += 64) {
-        u32 w[80];
-        for (int i = 0; i < 16; i++)
-            w[i] = rd32be(msg.data() + off + i * 4);
-        for (int i = 16; i < 80; i++)
-            w[i] = rol32(w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16], 1);
-        u32 a = h0, b = h1, c = h2, d = h3, e = h4;
-        for (int i = 0; i < 80; i++) {
-            u32 f, k;
-            if (i < 20) {
-                f = (b & c) | (~b & d);
-                k = 0x5A827999;
-            } else if (i < 40) {
-                f = b ^ c ^ d;
-                k = 0x6ED9EBA1;
-            } else if (i < 60) {
-                f = (b & c) | (b & d) | (c & d);
-                k = 0x8F1BBCDC;
-            } else {
-                f = b ^ c ^ d;
-                k = 0xCA62C1D6;
-            }
-            u32 t = rol32(a, 5) + f + e + k + w[i];
-            e = d;
-            d = c;
-            c = rol32(b, 30);
-            b = a;
-            a = t;
-        }
-        h0 += a;
-        h1 += b;
-        h2 += c;
-        h3 += d;
-        h4 += e;
-    }
+    for (size_t off = 0; off < msg.size(); off += 64)
+        sha1_compress(h, (const u8 *)msg.data() + off);
     Bytes out;
-    out += p32be(h0);
-    out += p32be(h1);
-    out += p32be(h2);
-    out += p32be(h3);
-    out += p32be(h4);
+    for (unsigned i=0;i<5;++i) out += p32be(h[i]);
     return out;
 }
 

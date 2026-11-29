@@ -85,7 +85,7 @@ struct UdpKey { int dev_port; Bytes dst_ip; int dst_port;
         return dst_port < o.dst_port; } };
 
 /* One --net-http-get reply: (path, status line, body). */
-struct HttpReply { std::string path; std::string status; Bytes body; };
+struct HttpReply { std::string path; std::string status; Bytes body; bool complete; };
 
 class NetStack {
 public:
@@ -108,6 +108,9 @@ public:
     void device_reset(u64 now_us);
     /* host listeners the --net-forward ports bound (the GUI's "Open in browser") */
     size_t listener_count() const { return listeners_.size(); }
+    int ping_replies() const { return ping_replies_; }
+    bool dhcp_bound() const { return !gateway && dhcp_state_=="BOUND" && ip.size()==4; }
+    const std::vector<HttpReply> &http_replies() const { return http_replies_; }
 
     /* called by TcpConn */
     void log(const std::string &msg);

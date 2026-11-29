@@ -188,11 +188,35 @@ bool machine_apb_clock_continuity() {
     CHECK(m.write(T0+0xc,4,0) && m.read(T0+4,4,v,false) && v==25);
     return true;
 }
+
+bool deferred_counter_reads_and_masked_alarm() {
+    Bus bus;XtensaCpu cpu(bus,true);Esp32Interrupts p(cpu);u32 value;u64 next;
+    CHECK(p.write(MAP+14*4,0,3));
+    CHECK(p.write(T0+0x10,0,100) && p.write(T0,0,cfg(2)|0xc00));
+    // Counter capture must include ticks that did not produce an IRQ event.
+    p.advance(73);
+    CHECK(p.write(T0+0xc,73,0) && p.read(T0+4,73,value) && value==36);
+    p.advance(199);
+    CHECK(p.read(T0+0x9c,199,value) && value==0);
+    p.advance(200); // Alarm latches even with its interrupt disabled.
+    CHECK(p.read(T0+0x9c,200,value) && value==1);
+    CHECK(!(cpu.special(XT_SR_INTERRUPT)&8));
+    CHECK(p.write(T0+0x98,200,1) && (cpu.special(XT_SR_INTERRUPT)&8));
+    CHECK(p.write(T0+0xa4,200,1));
+    // A newly armed deadline is relative to the current counter phase.
+    CHECK(p.write(T0+0x10,201,130) && p.write(T0,201,cfg(2)|0xc00));
+    cpu.set_special(XT_SR_PS,0);cpu.set_special(XT_SR_INTENABLE,8);
+    p.advance(239);
+    CHECK(p.next_event_ticks(next) && next==21);
+    p.advance(260);
+    CHECK(cpu.special(XT_SR_INTERRUPT)&8);
+    return true;
+}
 }
 
 int esp_interrupt_tests() {
     checks=0;
-    if(!two_cpu_matrix_routing())return -1;
+    if(!two_cpu_matrix_routing() || !deferred_counter_reads_and_masked_alarm())return -1;
     if (!registers_and_counters() || !level_alarm_and_reload() || !shared_edge_and_masked_deadlines() || !down_counter_and_core_isolation() || !watchdog_group_sources() || !machine_apb_clock_continuity()) return -1;
     printf("All ESP32 interrupt/timer tests passed (%d checks).\n",checks);
     return checks;

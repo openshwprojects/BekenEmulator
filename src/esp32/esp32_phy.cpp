@@ -1,6 +1,8 @@
 #include "esp32/esp32_phy.h"
+#include "esp32/esp32_bluetooth.h"
 #include "esp/esp_state.h"
 #include "esp/esp_rf_math.h"
+#include <algorithm>
 namespace {
 const u32 NF_CONTROL=0x3ff5c018,NF_RESULT=0x3ff5c050;
 const u32 NF_STATE=esp_state::PHY_ESP32,NF_DEADLINE=NF_STATE+4;
@@ -135,96 +137,96 @@ const Register controls[] = {
     {0x3ff450d0,0xffffffff,2},
     {0x3ff450f0,0xffffffff,2},
     {0x3ff460c0,0x00000080,2}, /* ram_en_pwdet front-end route enable */
-    /* set_chan_freq_hw_init programs upper16 to0x0c80 after preserving
-     * lower16. No active MAC request or status is accepted here. */
-    {0x3ff71000,0xffffffff,4},
-    {0x3ff71004,0xffffffff,4},
-    {0x3ff71008,0xffffffff,4},
-    {0x3ff7100c,0xffffffff,4},
-    {0x3ff71010,0xffffffff,4},
-    {0x3ff71018,0xffffffff,4},
-    {0x3ff7101c,0xffffffff,4},
-    {0x3ff71020,0xffffffff,4},
-    {0x3ff71024,0xffffffff,4},
-    {0x3ff71028,0xffffffff,4},
-    {0x3ff7102c,0xffffffff,4},
-    {0x3ff71030,0xffffffff,4},
-    {0x3ff71034,0xffffffff,4},
-    {0x3ff71038,0xffffffff,4},
-    {0x3ff7103c,0xffffffff,4},
-    {0x3ff71040,0xffffffff,4},
-    {0x3ff71044,0xffffffff,4},
-    {0x3ff71050,0xffffffff,4},
-    {0x3ff71060,0xffffffff,4},
-    {0x3ff71064,0xffffffff,4},
-    {0x3ff71070,0xffffffff,4},
-    {0x3ff71074,0xffffffff,4},
-    {0x3ff71080,0xffffffff,4},
-    {0x3ff71098,0xffffffff,4},
-    {0x3ff710a0,0xffffffff,4},
-    {0x3ff710a4,0xffffffff,4},
-    {0x3ff710b0,0xffffffff,4},
-    {0x3ff710b4,0xffffffff,4},
-    {0x3ff710b8,0xffffffff,4},
-    {0x3ff710bc,0xffffffff,4},
-    {0x3ff710c0,0xffffffff,4},
-    {0x3ff710c4,0xffffffff,4},
-    {0x3ff710c8,0xffffffff,4},
-    {0x3ff710d0,0xffffffff,4},
-    {0x3ff71140,0xffffffff,4},
-    {0x3ff71144,0xffffffff,4},
-    {0x3ff71148,0xffffffff,4},
-    {0x3ff7114c,0xffffffff,4},
-    {0x3ff71150,0xffffffff,4},
-    {0x3ff71154,0xffffffff,4},
-    {0x3ff71160,0xffffffff,4},
-    {0x3ff71180,0xffffffff,4},
-    {0x3ff711a0,0xffffffff,4},
-    {0x3ff711b0,0xffffffff,4},
-    {0x3ff711b4,0xffffffff,4},
-    {0x3ff711b8,0xffffffff,4},
-    {0x3ff711bc,0xffffffff,4},
-    {0x3ff711c0,0xffffffff,4},
-    {0x3ff711c4,0xffffffff,4},
-    {0x3ff711c8,0xffffffff,4},
-    {0x3ff711cc,0xffffffff,4},
-    {0x3ff711d0,0xffffffff,4},
-    {0x3ff711e0,0xffffffff,4},
-    {0x3ff71200,0xffffffff,4},
-    {0x3ff71204,0xffffffff,4},
-    {0x3ff7120c,0xffffffff,4},
-    {0x3ff71210,0xffffffff,4},
-    {0x3ff71218,0xffffffff,4},
-    {0x3ff7121c,0xffffffff,4},
-    {0x3ff71220,0xffffffff,4},
-    {0x3ff71224,0xffffffff,4},
-    {0x3ff71228,0xffffffff,4},
-    {0x3ff7122c,0xffffffff,4},
-    {0x3ff71250,0xffffffff,4},
-    {0x3ff71254,0xffffffff,4},
-    {0x3ff71260,0xffffffff,4},
-    {0x3ff71270,0xffffffff,4},
-    {0x3ff71274,0xffffffff,4},
-    {0x3ff71280,0xffffffff,4},
-    {0x3ff71290,0xffffffff,4},
-    {0x3ff712a0,0xffffffff,4},
-    {0x3ff712b0,0xffffffff,4},
-    {0x3ff712b4,0xffffffff,4},
-    {0x3ff712b8,0xffffffff,4},
-    {0x3ff712c0,0xffffffff,4},
-    {0x3ff712c4,0xffffffff,4},
-    {0x3ff712c8,0xffffffff,4},
-    {0x3ff712cc,0xffffffff,4},
-    {0x3ff712d0,0xffffffff,4},
-    {0x3ff712d4,0xffffffff,4},
-    {0x3ff712e0,0xffffffff,4},
-    {0x3ff712f0,0xffffffff,4},
-    {0x3ff71300,0xffffffff,4},
-    {0x3ff71320,0xffffffff,4},
-    {0x3ff71324,0xffffffff,4},
-    {0x3ff71328,0xffffffff,4},
-    {0x3ff7132c,0xffffffff,4},
-    {0x3ff71390,0xffffffff,4},
+    /* RivieraWaves BT/BLE registers use DPORT_RW_BTMAC_RST bit9, separate
+     * from Wi-Fi MAC bit2 (ESP-IDF esp32 clk_gate_ll.h / dport_reg.h). */
+    {0x3ff71000,0xffffffff,512},
+    {0x3ff71004,0xffffffff,512},
+    {0x3ff71008,0xffffffff,512},
+    {0x3ff7100c,0xffffffff,512},
+    {0x3ff71010,0xffffffff,512},
+    {0x3ff71018,0xffffffff,512},
+    {0x3ff7101c,0xffffffff,512},
+    {0x3ff71020,0xffffffff,512},
+    {0x3ff71024,0xffffffff,512},
+    {0x3ff71028,0xffffffff,512},
+    {0x3ff7102c,0xffffffff,512},
+    {0x3ff71030,0xffffffff,512},
+    {0x3ff71034,0xffffffff,512},
+    {0x3ff71038,0xffffffff,512},
+    {0x3ff7103c,0xffffffff,512},
+    {0x3ff71040,0xffffffff,512},
+    {0x3ff71044,0xffffffff,512},
+    {0x3ff71050,0xffffffff,512},
+    {0x3ff71060,0xffffffff,512},
+    {0x3ff71064,0xffffffff,512},
+    {0x3ff71070,0xffffffff,512},
+    {0x3ff71074,0xffffffff,512},
+    {0x3ff71080,0xffffffff,512},
+    {0x3ff71098,0xffffffff,512},
+    {0x3ff710a0,0xffffffff,512},
+    {0x3ff710a4,0xffffffff,512},
+    {0x3ff710b0,0xffffffff,512},
+    {0x3ff710b4,0xffffffff,512},
+    {0x3ff710b8,0xffffffff,512},
+    {0x3ff710bc,0xffffffff,512},
+    {0x3ff710c0,0xffffffff,512},
+    {0x3ff710c4,0xffffffff,512},
+    {0x3ff710c8,0xffffffff,512},
+    {0x3ff710d0,0xffffffff,512},
+    {0x3ff71140,0xffffffff,512},
+    {0x3ff71144,0xffffffff,512},
+    {0x3ff71148,0xffffffff,512},
+    {0x3ff7114c,0xffffffff,512},
+    {0x3ff71150,0xffffffff,512},
+    {0x3ff71154,0xffffffff,512},
+    {0x3ff71160,0xffffffff,512},
+    {0x3ff71180,0xffffffff,512},
+    {0x3ff711a0,0xffffffff,512},
+    {0x3ff711b0,0xffffffff,512},
+    {0x3ff711b4,0xffffffff,512},
+    {0x3ff711b8,0xffffffff,512},
+    {0x3ff711bc,0xffffffff,512},
+    {0x3ff711c0,0xffffffff,512},
+    {0x3ff711c4,0xffffffff,512},
+    {0x3ff711c8,0xffffffff,512},
+    {0x3ff711cc,0xffffffff,512},
+    {0x3ff711d0,0xffffffff,512},
+    {0x3ff711e0,0xffffffff,512},
+    {0x3ff71200,0xffffffff,512},
+    {0x3ff71204,0xffffffff,512},
+    {0x3ff7120c,0xffffffff,512},
+    {0x3ff71210,0xffffffff,512},
+    {0x3ff71218,0xffffffff,512},
+    {0x3ff7121c,0xffffffff,512},
+    {0x3ff71220,0xffffffff,512},
+    {0x3ff71224,0xffffffff,512},
+    {0x3ff71228,0xffffffff,512},
+    {0x3ff7122c,0xffffffff,512},
+    {0x3ff71250,0xffffffff,512},
+    {0x3ff71254,0xffffffff,512},
+    {0x3ff71260,0xffffffff,512},
+    {0x3ff71270,0xffffffff,512},
+    {0x3ff71274,0xffffffff,512},
+    {0x3ff71280,0xffffffff,512},
+    {0x3ff71290,0xffffffff,512},
+    {0x3ff712a0,0xffffffff,512},
+    {0x3ff712b0,0xffffffff,512},
+    {0x3ff712b4,0xffffffff,512},
+    {0x3ff712b8,0xffffffff,512},
+    {0x3ff712c0,0xffffffff,512},
+    {0x3ff712c4,0xffffffff,512},
+    {0x3ff712c8,0xffffffff,512},
+    {0x3ff712cc,0xffffffff,512},
+    {0x3ff712d0,0xffffffff,512},
+    {0x3ff712d4,0xffffffff,512},
+    {0x3ff712e0,0xffffffff,512},
+    {0x3ff712f0,0xffffffff,512},
+    {0x3ff71300,0xffffffff,512},
+    {0x3ff71320,0xffffffff,512},
+    {0x3ff71324,0xffffffff,512},
+    {0x3ff71328,0xffffffff,512},
+    {0x3ff7132c,0xffffffff,512},
+    {0x3ff71390,0xffffffff,512},
     {0x3ff720dc,0xffffffff,4},
     {0x3ff720f0,0xffffffff,4},
     {0x3ff720f4,0xffffffff,4},
@@ -481,8 +483,35 @@ u32 canonical(u32 address) {
     if(address>=0x60000000 && address<0x60040000)return address-0x60000000+0x3ff40000;
     return address;
 }
+struct RegisterLookup {
+    enum { COUNT=sizeof(controls)/sizeof(controls[0]) };
+    const Register *sorted[COUNT];
+    struct Less {
+        bool operator()(const Register *a,const Register *b) const {
+            return a->address!=b->address?a->address<b->address:a<b;
+        }
+    };
+    RegisterLookup() {
+        for(unsigned i=0;i<COUNT;++i)sorted[i]=controls+i;
+        std::sort(sorted,sorted+COUNT,Less());
+    }
+    const Register *find(u32 address) const {
+        unsigned lo=0,hi=COUNT;
+        while(lo<hi) {
+            const unsigned mid=lo+(hi-lo)/2;
+            if(sorted[mid]->address<address)lo=mid+1;
+            else hi=mid;
+        }
+        return lo<COUNT && sorted[lo]->address==address?sorted[lo]:0;
+    }
+};
+/* Build an immutable index once; register definitions stay in one table, and
+ * every APB access avoids a linear scan of hundreds of unrelated controls. */
+const RegisterLookup control_lookup;
 const Register *reg(u32 address) {
-    for(unsigned i=0;i<sizeof(controls)/sizeof(controls[0]);++i)if(controls[i].address==address)return &controls[i];
+    if(address&3)return 0;
+    const Register *definition=control_lookup.find(address);
+    if(definition)return definition;
     if(!(address&3) && ((address>=0x3ff73ce4 && address<=0x3ff73d20) ||
                         (address>=0x3ff740b4 && address<=0x3ff74284) ||
                         (address>=0x3ff74400 && address<=0x3ff747fc) ||
@@ -571,15 +600,16 @@ Result read(std::map<u32,u32> &r,u32 address,u32 &value,u64 now) {
     if(address==0x3ff5d008){value=0;return OK;}
     if(iq_est_readback(address)){value=stored(r,address);return OK;}
     if(!reg(address))return UNHANDLED;
+    const esp32_bluetooth::Result bt=esp32_bluetooth::read(r,address,value,now);
+    if(bt!=esp32_bluetooth::UNHANDLED)return bt==esp32_bluetooth::OK?OK:ERROR;
     value=stored(r,address);
     if(address==0x3ff71004 && !value)value=0x08000b00;
     if(address==0x3ff71204 && !value)value=0x08000900;
     if(address==0x3ff4607c && (value&3)==3)value|=0x80000000u;
     if(address==0x3ff73d24)value|=1;
-    if(address==0x3ff71030)value|=0x8000;
     return OK;
 }
-Result write(std::map<u32,u32> &r,u32 address,u32 value,std::string &error,u64 now) {
+Result write(std::map<u32,u32> &r,u32 address,u32 value,std::string &error,u64 now,unsigned xtal_mhz) {
     address=canonical(address);
     if(address==NF_RESULT){error="ESP32 receiver noise result is read-only";return ERROR;}
     if(pbus_readback(address)){error="ESP32 PBUS readback is read-only";return ERROR;}
@@ -587,15 +617,20 @@ Result write(std::map<u32,u32> &r,u32 address,u32 value,std::string &error,u64 n
     if(address==0x3ff5d008){error="ESP32 baseband watchdog status is read-only";return ERROR;}
     const Register *definition=reg(address);
     if(!definition)return UNHANDLED;
-    if(stored(r,0x3ff000d0)&definition->reset_line){error="ESP32 radio controller is held in reset";return ERROR;}
+    /* ESP-IDF 5.3.6 coex_bt_high_prio configures both coexistence controls
+     * through the 0x6003xxxx aliases during Wi-Fi-only initialization, while
+     * RW_BTMAC_RST is asserted. These passive APB controls remain accessible;
+     * this exception does not enable controller commands or imply retention
+     * across a Bluetooth reset edge. ROM r_lld_wlcoex_set also identifies
+     * 0x3ff71300 as the BLE/WLAN coexistence control. */
+    const bool coexistence=address==0x3ff710d0 || address==0x3ff71300;
+    if(!coexistence && (stored(r,0x3ff000d0)&definition->reset_line)) {
+        error="ESP32 radio controller is held in reset";return ERROR;
+    }
+    const esp32_bluetooth::Result bt=esp32_bluetooth::write(r,address,value,error,now,xtal_mhz);
+    if(bt!=esp32_bluetooth::UNHANDLED)return bt==esp32_bluetooth::OK?OK:ERROR;
     if(address==NF_CONTROL)value&=~0x01000000u; /* status cannot be supplied by guest */
     if(address==PBUS_STATUS || address==0x3ff4607c)value&=~0x80000000u;
-    if((address==0x3ff7101c || address==0x3ff7121c) && (value&0x80000000u)) {
-        /* BT/BLE Link Layer clock latch: bit 31 is latch request/busy flag.
-         * The 28-bit 3.2 kHz (312.5 us half-slot) counter is latched synchronously. */
-        value=(value&0x70000000u)|(u32)(((now*16)/5000)&0x0fffffffu);
-        r[address+4]=(u32)(now%312);
-    }
     if(value&~definition->supported){error="unsupported ESP32 radio control";return ERROR;}
     if(address==PBUS_COMMAND) {
         const bool busy=pbus_update(r,now);const u32 old=stored(r,address);
@@ -637,6 +672,21 @@ bool set_noise_amplitude(std::map<u32,u32> &r,unsigned amplitude) {
     if(amplitude>511)return false;
     r[NF_AMPLITUDE]=amplitude;return true;
 }
+unsigned primary_channel(const std::map<u32,u32> &r,u32 frequency_khz) {
+    /* IDF libnet80211 chm_set_current_channel translates secondary-above
+     * into RF+10MHz/PHY mode2 and secondary-below into RF-10MHz/mode3.
+     * libphy bb_bss_cbw40 clears/sets 0x3ff5cc0c bit0 for these modes.
+     * ram_bb_bss_cbw40_dig selects DPORT[3:2]=1 for 40MHz. Mode1 instead
+     * selects center-channel HT20 reception via ram_cbw2040_cfg bit6. */
+    const unsigned width=(stored(r,0x3ff00024)>>2)&3;
+    if(!width)return esp_rf_math::wifi_channel(frequency_khz);
+    if(width!=1 || frequency_khz<10000 || frequency_khz>0xffffffffu-10000)return 0;
+    if(stored(r,0x3ff5d000)&64)return esp_rf_math::wifi_channel(frequency_khz);
+    const unsigned lower=esp_rf_math::wifi_channel(frequency_khz-10000);
+    const unsigned upper=esp_rf_math::wifi_channel(frequency_khz+10000);
+    if(!lower || !upper || lower>13 || upper>13)return 0;
+    return (stored(r,0x3ff5cc0c)&1)?upper:lower;
+}
 bool agc_enabled(const std::map<u32,u32> &r) {
     return !(stored(r,0x3ff000d0)&1) && !(stored(r,0x3ff5c080)&1) && (stored(r,0x3ff5c030)&0x130)==0x10;
 }
@@ -654,6 +704,15 @@ void reset_mac(std::map<u32,u32> &r) {
     for(u32 addr=0x3ff740b4;addr<=0x3ff74284;addr+=4)r.erase(addr);
     for(u32 addr=0x3ff74400;addr<=0x3ff747fc;addr+=4)r.erase(addr);
     r.erase(0x3ff73098);r.erase(0x3ff732fc);
+}
+void reset_bluetooth(std::map<u32,u32> &r,u64 now) {
+    for(unsigned i=0;i<sizeof(controls)/sizeof(controls[0]);++i)
+        if(controls[i].reset_line==512)r.erase(controls[i].address);
+    for(unsigned core=0;core<2;++core) {
+        const u32 base=0x3ff71000+core*0x200;
+        r[base+0x1c]=0;r[base+0x20]=624;
+    }
+    esp32_bluetooth::reset(r,now);
 }
 bool frontend_signal(const std::map<u32,u32> &r,unsigned shift,bool automatic) {
     if(shift<8 || shift>16 || (shift&1) || (stored(r,0x3ff000d0)&2))return false;

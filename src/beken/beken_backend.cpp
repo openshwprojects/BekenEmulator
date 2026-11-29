@@ -63,6 +63,10 @@ EmulatorBackend *build_beken_backend(const std::string &path, const BuildOptions
         if (err) *err = "--rom is not supported by the Beken backend.";
         return 0;
     }
+    if (options.rom_hle) {
+        if (err) *err = "--rom-hle is not supported by the Beken backend.";
+        return 0;
+    }
     if (options.xtal_mhz) {
         if (err) *err = "--xtal-mhz is not supported by the Beken backend.";
         return 0;

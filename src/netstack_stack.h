@@ -441,13 +441,10 @@ void NetStack::http_client_tick() {
     log(strf("[NET] HTTP GET http://%s%s", ip2str(device_ip_).c_str(), path.c_str()));
 }
 void NetStack::report_http(TcpConn *conn, const Bytes &data) {
-    size_t sep = data.find("\r\n\r\n");
-    Bytes head, body;
-    if (sep != std::string::npos) { head = data.substr(0, sep); body = data.substr(sep + 4); }
-    else { size_t s2 = data.find("\n\n"); if (s2 != std::string::npos) { head = data.substr(0, s2); body = data.substr(s2 + 2); } else { head = data; } }
-    std::string status;
-    if (!head.empty()) { size_t nl = head.find("\n"); status = strip(nl == std::string::npos ? head : head.substr(0, nl)); }
-    else status = "(empty reply)";
+    StrList lines;size_t body_start=0;
+    const bool headers=http_response_headers(data,lines,body_start);
+    const Bytes body=headers?data.substr(body_start):Bytes();
+    const std::string status=data.empty()?"(empty reply)":strip(data.substr(0,data.find('\n')));
     std::string text = body;
     /* collapse whitespace */
     std::string one; bool sp = false;
@@ -455,6 +452,7 @@ void NetStack::report_http(TcpConn *conn, const Bytes &data) {
     if (one.size() > 300) one = one.substr(0, 300) + " ...";
     log(strf("[NET] HTTP GET %s -> %s, %d byte body: %s", conn->request_path.c_str(), status.c_str(), (int)body.size(), one.c_str()));
     HttpReply r; r.path = conn->request_path; r.status = status; r.body = body;
+    r.complete=!conn->capture_truncated && http_response_complete(data,conn->fin_rcvd);
     http_replies_.push_back(r);
 }
 void NetStack::forward_open(sock_t sock, int dport) {

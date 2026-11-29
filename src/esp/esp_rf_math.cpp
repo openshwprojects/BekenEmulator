@@ -2,6 +2,15 @@
 #include <math.h>
 
 namespace esp_rf_math {
+unsigned wifi_channel(u32 frequency_khz)
+{
+    for(unsigned channel=1;channel<=14;++channel) {
+        const u32 center=channel==14?2484000:2407000+channel*5000;
+        const u32 distance=frequency_khz>center?frequency_khz-center:center-frequency_khz;
+        if(distance<=500)return channel;
+    }
+    return 0;
+}
 bool pll_frequency_khz(u8 integer,u8 fraction_high,u8 fraction_low,
                        u32 xtal_khz,u32 &frequency_khz)
 {

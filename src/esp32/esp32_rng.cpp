@@ -9,9 +9,8 @@ struct Reg {u32 address,reset,mask;};
 const Reg configuration[]={
     {0x3ff48800,0x70902,0x1fffffff}, {0x3ff4880c,0x20000a,0x0fffffff},
     {0x3ff4882c,15,0x01ffffff}, {0x3ff48890,0x70902,0x3fffffff},
-    /* sens_reg.h: per-pad attenuation and ADC2 RTC route. DONE/DATA are
-     * read-only; configuration alone must not manufacture a conversion. */
-    {0x3ff48838,0xffffffff,0xffffffff}, {0x3ff48894,0,0xfffe0000},
+    /* Per-pad ADC2 attenuation; RTC conversion state belongs to EspAdc. */
+    {0x3ff48838,0xffffffff,0xffffffff},
     {0x3ff66010,0x007f8240,0x07ffffff}, {0x3ff66014,0x1fe,0x7ff},
     {0x3ff66018,0x0208ff08,0xffffffff},
     {0x3ff6601c,0x0f0f0f0f,0xffffffff}, {0x3ff66020,0x0f0f0f0f,0xffffffff},
@@ -80,8 +79,6 @@ Result write(std::map<u32,u32> &regs,u32 address,u32 value,std::string *error)
         return fail(error,"ESP32 ULP execution is not implemented");
     if(address==0x3ff66010 && (value&3)==3)
         return fail(error,"ESP32 software ADC conversion is not implemented");
-    if(address==0x3ff48894 && (value&0x60000)==0x60000)
-        return fail(error,"ESP32 ADC2 RTC software conversion is not implemented");
     if(address==0x3ff4f008 || address==0x3ff6d008) {
         if(value&16)return fail(error,"ESP32 I2S audio transmit is not implemented");
         if((value&32) && !(value&2)) {

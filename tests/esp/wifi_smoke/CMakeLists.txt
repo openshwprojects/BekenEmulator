@@ -1,0 +1,6 @@
+cmake_minimum_required(VERSION 3.16)
+option(WIFI_SMOKE_OPEN "Use an open AP as the unencrypted control fixture" OFF)
+option(WIFI_SMOKE_STATION "Connect as a station instead of hosting a softAP" OFF)
+include($ENV{IDF_PATH}/tools/cmake/project.cmake)
+set(COMPONENTS main)
+project(esp_wifi_smoke)

@@ -39,11 +39,7 @@ State snapshot(std::map<u32,u32> &regs,unsigned xtal_mhz,u64 now_us)
          * this is channel identification, not a receiver bandwidth model. */
         esp_rf_math::pll_frequency_khz((u8)get(regs,0xfe000363),
             (u8)get(regs,0xfe000463),(u8)get(regs,0xfe000563),xtal_mhz*1000,state.frequency_khz);
-        for(unsigned channel=1;channel<=14;++channel) {
-            const u32 center=channel==14?2484000:2407000+channel*5000;
-            const u32 distance=state.frequency_khz>center?state.frequency_khz-center:center-state.frequency_khz;
-            if(distance<=500) { state.channel=channel;break; }
-        }
+        state.channel=esp_rf_math::wifi_channel(state.frequency_khz);
     }
     state.pll_enabled=(get(regs,0xfe000063)&16)!=0; // ROM SDM control7 ->23
     const u32 rf=get(regs,0x600005c8);
@@ -51,9 +47,11 @@ State snapshot(std::map<u32,u32> &regs,unsigned xtal_mhz,u64 now_us)
     state.channel_tuning=(rf&0x00f00000)!=0; // ram_set_channel_freq brackets23:20
     state.calibration_held=(get(regs,0xfe040062)&64)!=0;
     state.calibration_pending=wide(regs,0xffff2004)!=0;
-    /* SDK stop_dig_rx sets9b08[27] and clears9a2c[19]; start_dig_rx
-     * clears the stop gate and restores the saved enable/configuration. */
-    state.digital_rx_enabled=!(get(regs,0x60009b08)&(1u<<27)) && (get(regs,0x60009a2c)&(1u<<19));
+    /* SDK disable_agc/enable_agc set/clear9b08[27]. stop_dig_rx also
+     * saves9a2c and clears its bit19, but start_dig_rx restores the saved
+     * word, including zero in a native-ROM RTOS SDK boot. That secondary
+     * configuration bit is not a required enable for automatic receive. */
+    state.digital_rx_enabled=!(get(regs,0x60009b08)&(1u<<27));
     state.mac_rx_enabled=(get(regs,0x3ff20004)&(1u<<31))!=0;
     return state;
 }
@@ -67,7 +65,6 @@ void note_write(std::map<u32,u32> &regs,u32 address,u32 old_value,u32 value)
     case 0xfe040062:mask=0x60;break;
     case 0x600005c8:mask=0x00f30000;break;
     case 0x60009b08:mask=1u<<27;break;
-    case 0x60009a2c:mask=1u<<19;break;
     case 0x3ff20004:mask=1u<<31;break;
     }
     if((old_value^value)&mask) {

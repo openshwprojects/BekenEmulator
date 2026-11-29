@@ -80,17 +80,23 @@ bool parse_elf_rom(const Bytes &bytes, u16 machine, std::vector<RomSegment> &seg
             if (end == Bytes::npos || end >= (u64)names + names_size)
                 return fail(segments, error, "Unterminated ROM ELF section name.");
             std::string label = bytes.substr((size_t)names + name, end - names - name);
-            if (label != ".data" && label.compare(0, 6, ".data_") != 0) continue;
+            const u32 sh_flags = rd32le(s + 8);
+            const bool ram_init = label == ".data" || label.compare(0, 6, ".data_") == 0
+                || label.compare(0, 6, ".data.") == 0;
+            const bool rom_rodata = !(sh_flags & 2) && (label == ".rodata"
+                || label.compare(0, 8, ".rodata_") == 0 || label.compare(0, 8, ".rodata.") == 0);
+            if (!ram_init && !rom_rodata) continue;
             if (rd32le(s + 4) != 1 || !size) continue; /* PROGBITS only */
-            if (!address || (rd32le(s + 8) & 4) || (u64)offset + size > bytes.size()
+            if (!address || (sh_flags & 4) || (u64)offset + size > bytes.size()
                 || (u64)address + size > 0x100000000ull || size > 0x100000 || total + size > 0x1000000)
                 return fail(segments, error, "Invalid ROM ELF RAM initializer.");
             for (size_t n = 0; n < segments.size(); ++n)
-                if (overlap(address, size, segments[n].address, segments[n].data.size()))
+                if (overlap(address, size, segments[n].address, segments[n].data.size())
+                    || (!ram_init && overlap(address, size, segments[n].physical_address, segments[n].data.size())))
                     return fail(segments, error, "ROM ELF RAM initializers overlap.");
             RomSegment initializer;
             initializer.address = initializer.physical_address = address;
-            initializer.initialize_ram = true;
+            initializer.initialize_ram = ram_init;
             initializer.data.assign(bytes, offset, size);
             segments.push_back(initializer);
             total += size;

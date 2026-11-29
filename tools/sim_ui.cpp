@@ -570,6 +570,8 @@ void SimUI::build_config()
     r.c1.push_back(std::make_pair(rom, 240));
     r.note = L::note(this, p, "Optional ESP ROM ELF or ESP8266 64 KiB raw ROM. Its instructions take precedence over built-in ROM services.");
     cfg_rows.push_back(r);
+    CHECK_ROW(0, "rom_hle", "accelerate ROM leaf calls",
+              "Bypass supplied ESP mask-ROM instructions on validated leaf memory, string, delay and GPIO calls.");
     r = CfgRow();
     r.group = 0;
     r.w0 = mk_label("crystal MHz", p);

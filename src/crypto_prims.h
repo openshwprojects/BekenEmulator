@@ -24,6 +24,8 @@ private:
 
 Bytes aes_ecb_encrypt(const Bytes &key, const Bytes &data);
 Bytes aes_ecb_decrypt(const Bytes &key, const Bytes &data);
+/* The AES substitution shared by AES and TKIP's key-mixing S-box. */
+u8 aes_substitute(u8 value);
 
 /* AES-GCM, matching pycryptodome's MODE_GCM used in netstack's TLS layer.
  * encrypt returns ciphertext and fills tag[16]; decrypt verifies the tag and
@@ -36,6 +38,9 @@ bool aes_gcm_decrypt(const Bytes &key, const Bytes &nonce, const Bytes &aad,
 /* Hashes: one-shot helpers returning the raw digest. */
 Bytes sha1(const Bytes &data);
 Bytes sha256(const Bytes &data);
+/* One SHA-1 compression block. State is five native words; block is
+ * exactly 64 bytes in message order. No padding or length is added. */
+void sha1_compress(u32 state[5], const u8 block[64]);
 /* One SHA-256 compression block. State is eight native words; block is
  * exactly 64 bytes in message order. No padding or length is added. */
 void sha256_compress(u32 state[8], const u8 block[64]);

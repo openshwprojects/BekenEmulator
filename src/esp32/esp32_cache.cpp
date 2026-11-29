@@ -36,7 +36,8 @@ void record_mmu_entry(std::map<u32,u32> &regs,unsigned core,u32 entry)
 {
     if(core>1)return;
     const u32 address=debug_register(core);
-    regs[address]=(get(regs,address)&0xfe00)|(entry&0x1ff);
+    u32 &state=regs[address];
+    state=(state&0xfe00)|(entry&0x1ff);
 }
 
 void record_disabled_access(std::map<u32,u32> &regs,Esp32Interrupts &interrupts,unsigned core,u32 address)

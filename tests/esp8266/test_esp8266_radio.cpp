@@ -28,14 +28,22 @@ int esp8266_radio_tests()
     tune(regs,0x5bb13b); // official SDK channel1 divider with26MHz XTAL
     state=esp8266_radio::snapshot(regs,26,0);
     CHECK(state.frequency_khz==2412000 && state.channel==1 && state.tx_ready());
-    CHECK(!state.digital_rx_enabled && !state.mac_rx_enabled && !state.rx_ready());
-    write(regs,0x60009a2c,1u<<19);
+    CHECK(state.digital_rx_enabled && !state.mac_rx_enabled && !state.rx_ready());
+    // Observed native-ROM RTOS SDK normal receive configuration. The SDK
+    // restores9a2c=0 after calibration; only9b08[27] inhibits digital RX.
+    write(regs,0x60009b08,0x800);
+    write(regs,0x60009a2c,0);
     state=esp8266_radio::snapshot(regs,26,0);
     CHECK(state.digital_rx_enabled && !state.rx_ready());
     write(regs,0x3ff20004,1u<<31);
     state=esp8266_radio::snapshot(regs,26,0);
     CHECK(state.mac_rx_enabled && state.rx_ready());
     u64 generation=state.generation;
+    write(regs,0x60009a2c,1u<<19);
+    CHECK(esp8266_radio::snapshot(regs,26,0).rx_ready());
+    CHECK(esp8266_radio::snapshot(regs,26,0).generation==generation);
+    write(regs,0x60009a2c,0);
+    CHECK(esp8266_radio::snapshot(regs,26,0).rx_ready());
     write(regs,0x60009b08,1u<<27); // stop_dig_rx, independent of MAC enable
     CHECK(!esp8266_radio::snapshot(regs,26,0).rx_ready());
     write(regs,0x60009b08,0);

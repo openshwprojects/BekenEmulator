@@ -1,4 +1,5 @@
 #include "esp32/esp32_rng.h"
+#include "esp/esp_adc.h"
 #include <stdio.h>
 
 namespace {
@@ -77,25 +78,25 @@ bool independent_i2s_clocks()
 
 bool power_detector_sar_route()
 {
-    std::map<u32,u32> regs;u32 value=0;std::string error;
+    EspAdc adc;std::map<u32,u32> regs;u32 value=0;std::string error;
     CHECK(esp32_rng::read(regs,0x3ff48838,value)==esp32_rng::OK && value==0xffffffff);
-    CHECK(esp32_rng::read(regs,0x3ff48894,value)==esp32_rng::OK && value==0);
+    CHECK(adc.read(regs,0x3ff48894,0,value) && value==0);
     /* Espressif pwdet_sar2_init selects the internal RF detector instead
      * of pads/DMA. This is routing setup, not a software conversion. */
     CHECK(esp32_rng::write(regs,0x3ff4880c,0x2c000a)==esp32_rng::OK);
     CHECK(esp32_rng::write(regs,0x3ff48890,0x08070902)==esp32_rng::OK);
     CHECK(esp32_rng::write(regs,0x3ff66010,0x007f8240)==esp32_rng::OK);
-    CHECK(esp32_rng::write(regs,0x3ff48894,0x80000000)==esp32_rng::OK);
+    CHECK(adc.write(regs,0x3ff48894,0,10000,0x80000000,error));
     CHECK(esp32_rng::write(regs,0x3ff48838,0x3ffffffc)==esp32_rng::OK);
     CHECK(esp32_rng::write(regs,0x3ff4882c,0x8f)==esp32_rng::OK);
-    CHECK(esp32_rng::read(regs,0x3ff48894,value)==esp32_rng::OK && value==0x80000000);
+    CHECK(adc.read(regs,0x3ff48894,0,value) && value==0x80000000);
     CHECK(esp32_rng::read(regs,0x3ff48838,value)==esp32_rng::OK && value==0x3ffffffc);
-    CHECK(esp32_rng::write(regs,0x3ff48894,0x8001ffff)==esp32_rng::OK);
-    CHECK(esp32_rng::read(regs,0x3ff48894,value)==esp32_rng::OK && value==0x80000000); /* DONE/data are read-only */
-    CHECK(esp32_rng::write(regs,0x3ff48894,0x80020000)==esp32_rng::OK); /* start ignored unless forced */
-    CHECK(esp32_rng::write(regs,0x3ff48894,0x80060000,&error)==esp32_rng::ERROR);
+    CHECK(adc.write(regs,0x3ff48894,0,10000,0x8001ffff,error));
+    CHECK(adc.read(regs,0x3ff48894,0,value) && value==0x80000000); /* DONE/data are read-only */
+    CHECK(adc.write(regs,0x3ff48894,0,10000,0x80020000,error)); /* start ignored unless forced */
+    CHECK(!adc.write(regs,0x3ff48894,0,10000,0x80060000,error));
     CHECK(error.find("conversion")!=std::string::npos);
-    CHECK(esp32_rng::read(regs,0x3ff48894,value)==esp32_rng::OK && value==0x80020000); /* rejected command is atomic */
+    CHECK(adc.read(regs,0x3ff48894,0,value) && value==0x80020000); /* rejected command is atomic */
     CHECK(esp32_rng::read(regs,0x3ff48834,value)==esp32_rng::UNHANDLED);
     return true;
 }

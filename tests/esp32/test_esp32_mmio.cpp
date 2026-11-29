@@ -24,6 +24,30 @@ bool cache_controls()
     return true;
 }
 
+bool bluetooth_reset_domains()
+{
+    EspMachine m(esp::CHIP_ESP32);u32 value=0;
+    CHECK(m.write(0x3ff7100c,4,0x1234));
+    CHECK(m.write(0x3ff7120c,4,0x5678));
+    CHECK(m.write(0x3ff73084,4,0x80000000u));
+    CHECK(m.write(0x3ff000d0,4,4));
+    CHECK(m.read(0x3ff7100c,4,value,false) && value==0x1234);
+    CHECK(m.read(0x3ff7120c,4,value,false) && value==0x5678);
+    CHECK(m.read(0x3ff73084,4,value,false) && value==0);
+    CHECK(m.write(0x3ff7100c,4,0x9abc));
+    CHECK(m.write(0x3ff000d0,4,512));
+    CHECK(m.read(0x3ff7100c,4,value,false) && value==0);
+    CHECK(m.read(0x3ff7120c,4,value,false) && value==0);
+    CHECK(!m.write(0x3ff7100c,4,1));
+    CHECK(!m.write(0x3ff7120c,4,1));
+    CHECK(m.write(0x3ff73084,4,0x80000000u));
+    CHECK(m.write(0x3ff000d0,4,0));
+    CHECK(m.write(0x6003100c,4,0x1357));
+    CHECK(m.write(0x6003120c,4,0x2468));
+    CHECK(m.read(0x3ff73084,4,value,false) && value==0x80000000u);
+    return true;
+}
+
 bool clock_configuration()
 {
     EspMachine m(esp::CHIP_ESP32); u32 v;
@@ -53,8 +77,8 @@ bool clock_configuration()
     CHECK(m.read(0x600088a0,4,v,false) && v==0);
     CHECK(m.write(0x3ff48854,4,0x40000));
     CHECK(m.read(0x3ff48854,4,v,false) && v==0x40000);
-    CHECK(m.write(0x3ff48854,4,0x60000));
-    CHECK(m.read(0x3ff48854,4,v,false) && (v & 0x30000) == 0x10000 && (v & 0xffff) == 0x800);
+    CHECK(!m.write(0x3ff48854,4,0x60000)); // no selected external ADC channel
+    CHECK(m.read(0x3ff48854,4,v,false) && v==0x40000);
     CHECK(m.read(0x3ff48834,4,v,false) && v==0xffffffff);
     CHECK(m.write(0x60008834,4,0x12345678));
     CHECK(m.read(0x3ff48834,4,v,false) && v==0x12345678);
@@ -208,6 +232,49 @@ bool sha256_accelerator()
     CHECK(m.write(0x3ff00020,4,2)); /* reset SHA context */
     CHECK(m.write(0x3ff00020,4,0));
     CHECK(!m.write(0x3ff03094,4,1));
+    return true;
+}
+
+bool sha1_accelerator()
+{
+    EspMachine m(esp::CHIP_ESP32); u32 value;
+    CHECK(m.write(0x3ff03080,4,0)); // command zero is inert
+    CHECK(!m.write(0x3ff03080,4,1)); // clock must be enabled
+    CHECK(m.write(0x3ff0001c,4,2));
+    CHECK(!m.write(0x3ff03084,4,1));
+    CHECK(!m.write(0x3ff03088,4,1));
+    /* FIPS180 two-block known answers, with both engines interleaved over
+     * their shared TEXT buffer. Each engine retains its own chaining state. */
+    Bytes block("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq");
+    block += char(0x80);block.resize(64,0);
+    for(unsigned i=0;i<16;++i)CHECK(m.write(0x3ff03000+4*i,4,rd32be(block.data()+4*i)));
+    CHECK(m.write(0x3ff03080,4,1));CHECK(m.write(0x3ff03090,4,1));
+    CHECK(m.read(0x3ff0308c,4,value,false) && value==0);
+    for(unsigned i=0;i<16;++i)CHECK(m.write(0x3ff03000+4*i,4,i==15?448:0));
+    CHECK(m.write(0x3ff03084,4,1));CHECK(m.write(0x3ff03094,4,1));
+    CHECK(m.write(0x3ff03088,4,1));Bytes digest;
+    for(unsigned i=0;i<5;++i){CHECK(m.read(0x3ff03000+4*i,4,value,false));digest+=p32be(value);}
+    CHECK(hexstr(digest)=="84983e441c3bd26ebaae4aa1f95129e5e54670f1");
+    CHECK(m.write(0x3ff03098,4,1));digest.clear();
+    for(unsigned i=0;i<8;++i){CHECK(m.read(0x3ff03000+4*i,4,value,false));digest+=p32be(value);}
+    CHECK(hexstr(digest)=="248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1");
+    block="abc";block+=char(0x80);block.resize(64,0);wr32be(&block[60],24);
+    for(unsigned i=0;i<16;++i)CHECK(m.write(0x3ff03000+4*i,4,rd32be(block.data()+4*i)));
+    CHECK(m.write(0x3ff03080,4,1)); // START replaces only SHA1's previous context
+    CHECK(m.write(0x3ff03088,4,1));digest.clear();
+    for(unsigned i=0;i<5;++i){CHECK(m.read(0x3ff03000+4*i,4,value,false));digest+=p32be(value);}
+    CHECK(hexstr(digest)=="a9993e364706816aba3e25717850c26c9cd0d89d");
+    CHECK(m.write(0x3ff03098,4,1));
+    CHECK(m.read(0x3ff03000,4,value,false) && value==0x248d6a61);
+    CHECK(!m.write(0x3ff0308c,4,1)); // BUSY is read-only
+    CHECK(m.write(0x3ff0001c,4,0));
+    CHECK(!m.write(0x3ff03088,4,1));
+    CHECK(m.write(0x3ff0001c,4,2));
+    CHECK(m.write(0x3ff00020,4,8)); // secure-boot reset also holds SHA
+    CHECK(!m.write(0x3ff03080,4,1));
+    CHECK(m.write(0x3ff00020,4,0));
+    CHECK(!m.write(0x3ff03088,4,1));CHECK(!m.write(0x3ff03098,4,1));
+    CHECK(m.read(0x3ff03000,4,value,false) && value==0);
     return true;
 }
 
@@ -682,10 +749,54 @@ static bool wifi_baseband_reset()
     return true;
 }
 
+bool bluetooth_sleep_interrupts()
+{
+    EspMachine m(esp::CHIP_ESP32);u32 value=0;
+    const u32 pc=0x40080000;
+    CHECK(m.write(pc,4,0x007000)); // WAITI0
+    m.cpu().set_pc(pc);m.cpu().set_special(XT_SR_PS,0);
+    m.cpu().set_special(XT_SR_VECBASE,pc);m.cpu().set_special(XT_SR_INTENABLE,8);
+    CHECK(m.write(0x3ff00104+6*4,4,3)); // RWBT source6 -> IRQ3
+    CHECK(m.write(0x3ff000d8,4,0x04000001) && m.write(0x3ff000d4,4,79));
+    CHECK(m.write(0x3ff71034,4,500) && m.write(0x3ff7100c,4,4));
+    CHECK(m.write(0x60031030,4,0x80000007));
+    CHECK(m.read(0x3ff71030,4,value,false) && value==0x80008007);
+    CHECK(m.write(0x3ff71030,4,0x80000017)); // early wake after one LP tick
+    CHECK(!(m.cpu().special(XT_SR_INTERRUPT)&8));
+    CHECK(m.step()==XTENSA_OK && !m.cpu().waiting());
+    CHECK(m.elapsed_us()==2 && (m.cpu().special(XT_SR_INTERRUPT)&8));
+    CHECK(m.read(0x60031010,4,value,false) && value==4);
+    CHECK(m.read(0x3ff71038,4,value,false) && value==1);
+    CHECK(m.write(0x60031018,4,4) && !(m.cpu().special(XT_SR_INTERRUPT)&8));
+    CHECK(m.write(0x3ff7100c,4,1));
+    CHECK(m.write(0x3ff71040,4,0) && m.write(0x3ff71044,4,0));
+    CHECK(m.write(0x3ff71030,4,0x8000000f));
+    m.cpu().set_pc(pc);m.cpu().set_special(XT_SR_PS,0);
+    CHECK(m.step()==XTENSA_OK && m.elapsed_us()==3);
+    CHECK(m.read(0x3ff71010,4,value,false) && value==1);
+    CHECK(m.write(0x3ff71018,4,1) && !(m.cpu().special(XT_SR_INTERRUPT)&8));
+    CHECK(m.write(0x3ff71030,4,0) && m.write(0x3ff7100c,4,4));
+    CHECK(m.write(0x3ff71030,4,0x80000007));
+    m.cpu().set_pc(pc);m.cpu().set_special(XT_SR_PS,0);
+    CHECK(m.step()==XTENSA_OK && m.elapsed_us()==1003);
+    CHECK(m.read(0x3ff71038,4,value,false) && value==500);
+    // Reset drops both the IRQ level and every pending wake/correction event.
+    CHECK(m.write(0x3ff000d0,4,512) && m.write(0x3ff000d0,4,0));
+    CHECK(!(m.cpu().special(XT_SR_INTERRUPT)&8));
+    CHECK(m.write(0x3ff71034,4,500) && m.write(0x3ff7100c,4,4));
+    CHECK(m.write(0x3ff71030,4,0x80000007));
+    CHECK(m.write(0x3ff000d0,4,512) && m.write(0x3ff000d0,4,0));
+    m.cpu().set_pc(pc);m.cpu().set_special(XT_SR_PS,0);
+    CHECK(m.step()==XTENSA_WAIT && m.elapsed_us()==1003);
+    CHECK(m.read(0x3ff71030,4,value,false) && value==0);
+    return true;
+}
+
 int esp32_mmio_tests()
 {
     checks = 0;
-    if (!cache_controls() || !clock_configuration() || !analog_pll_bus() || !rtc_startup_power_controls() || !sha256_accelerator() || !rtc_time_and_storage() || !rtc_calibration() || !rtc_watchdog() || !timer_group_watchdog() || !watchdog_idle_deadline() || !software_reset_requests() || !watchdog_reset_domains() || !efuse_read_controller() || !flash_mmu() || !per_core_flash_mmu() || !psram_cache_mapping() || !per_core_psram_mapping() || !wifi_timestamp() || !wifi_baseband_reset()) return -1;
+    if(!bluetooth_sleep_interrupts() || !sha1_accelerator())return -1;
+    if (!cache_controls() || !clock_configuration() || !analog_pll_bus() || !rtc_startup_power_controls() || !sha256_accelerator() || !rtc_time_and_storage() || !rtc_calibration() || !rtc_watchdog() || !timer_group_watchdog() || !watchdog_idle_deadline() || !software_reset_requests() || !watchdog_reset_domains() || !efuse_read_controller() || !flash_mmu() || !per_core_flash_mmu() || !psram_cache_mapping() || !per_core_psram_mapping() || !wifi_timestamp() || !wifi_baseband_reset() || !bluetooth_reset_domains()) return -1;
     return checks;
 }
 

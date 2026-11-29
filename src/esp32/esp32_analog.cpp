@@ -105,8 +105,8 @@ bool run_sequence(std::map<u32,u32> &r,u32 config,u64 now,u32 xtal_khz) {
             if(reg==0 && (data&~0x17u))return false;
             r[SDM+reg*4]=data;
         } else if(host==1 && block==0x62 && reg<=2) {
-            r[RFPLL+reg*4]=data;
             if(reg==0)pll_control(r,data,now,xtal_khz);
+            else r[RFPLL+reg*4]=data;
         } else if(host==0 && block==0x64 && (reg==4 || reg==7)) {
             r[RFRX+reg*4]=data;
         } else return false;
@@ -153,6 +153,19 @@ void sar_convert(std::map<u32,u32> &r,u32 control) {
 }
 
 namespace esp32_analog {
+RadioState radio_state(std::map<u32,u32> &r,u32 xtal_khz,u64 now)
+{
+    pll_update(r,now);
+    RadioState state;
+    if(r.find(SDM+12)!=r.end() && r.find(SDM+16)!=r.end() && r.find(SDM+20)!=r.end())
+        esp_rf_math::pll_frequency_khz((u8)stored(r,SDM+12),(u8)stored(r,SDM+16),
+            (u8)stored(r,SDM+20),xtal_khz,state.frequency_khz);
+    state.enabled=(stored(r,SDM,0x17)&16)!=0 && state.frequency_khz!=0;
+    state.calibration_held=(stored(r,RFPLL)&0x40)!=0;
+    state.calibration_pending=stored(r,PLL_DEADLINE)!=0 || stored(r,PLL_DEADLINE_HIGH)!=0;
+    return state;
+}
+
 Result read(const std::map<u32,u32> &r,u32 address,u32 &value)
 {
     address=canonical(address);
@@ -222,7 +235,12 @@ Result write(std::map<u32,u32> &r,u32 address,u32 value,std::string &error,u64 n
     const unsigned block=value&255,reg=(value>>8)&255;
     u32 cell=0;
     if(address==BASE+16 && block==0x66 && reg<=12) {
-        if(stored(r,GATE,0x1ff00)&0x20000)return fail(error,"ESP32 BBPLL analog bus disabled");
+        /* libphy ram_chip_i2c_readReg uses get_i2c_read_mask to select the
+         * readback driver in GATE; ram_chip_i2c_writeReg does not touch it.
+         * BT wake restores BBADC_CAL_7_0 (reg12) after another block's read
+         * has deselected BBPLL. Writes still reach the addressed device. */
+        if(!(value&0x01000000) && (stored(r,GATE,0x1ff00)&0x20000))
+            return fail(error,"ESP32 BBPLL analog readback disabled");
         cell=esp_state::ANALOG+reg*4;
     } else if(address==BASE && block==0x63 && (reg<=1 || (reg>=3 && reg<=5)))cell=SDM+reg*4;
     /* chip_v7_rxmax_ext_ana supplies LNA/VGA capacitor trims; it does not

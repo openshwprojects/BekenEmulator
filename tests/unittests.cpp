@@ -11,6 +11,7 @@
 #include "tuyamcu.h"
 #include "beken/blecore.h"
 #include "wpa2.h"
+#include "wpa2_supplicant.h"
 #include "beken/wifimac.h"
 #include "wifipeer.h"
 #include "netstack.h"
@@ -27,10 +28,14 @@ int xtensa_tests();
 int run_esp_machine_tests();
 int rom_image_tests();
 int esp32_mmio_tests();
+int esp32_rom_syscall_tests();
+int esp8266_rom_crypto_tests();
 int esp_timing_tests();
 int esp_clocked_device_tests();
 int esp8266_radio_tests();
 int esp_wifi_acceptance_tests();
+int esp_wifi_receiver_tests();
+int esp_wifi_crypto_tests();
 int esp_spi_tests();
 int esp_interrupt_tests();
 int esp_exception_tests();
@@ -41,6 +46,15 @@ int esp_multicore_tests();
 int esp_reset_tests();
 int esp_psram_tests();
 int esp_gpio_tests();
+int esp_rom_gpio_tests();
+int esp32_ledc_tests();
+int esp32_i2c_tests();
+int esp32_spi_tests();
+int esp32_spi_dma_tests();
+int esp8266_hspi_tests();
+int esp_adc_tests();
+int esp32_adc2_tests();
+int esp32_wifi_dma_tests();
 int esp_memory_tests();
 int esp_acceptance_tests();
 int esp8266_timer_tests();
@@ -55,7 +69,13 @@ int esp8266_wifi_dma_tests();
 int esp_wifi_tests();
 int esp32_analog_tests();
 int esp32_phy_tests();
+int esp32_bluetooth_tests();
+int esp32_ble_radio_tests();
+int esp32_ble_machine_tests();
+int wpa2_ccmp_tests();
+int wpa2_tkip_tests();
 int esp_rf_math_tests();
+int esp32s3_tests();
 
 /* tuya_config_dump_tests takes the repo root; "" = locate firmwares/ itself. */
 static int tuya_config_dump_tests_default() { return tuya_config::tuya_config_dump_tests(); }
@@ -74,10 +94,14 @@ int main(int argc, char **argv)
         {"xtensa", xtensa_tests},
         {"esp_machine", run_esp_machine_tests},
         {"esp32_mmio", esp32_mmio_tests},
+        {"esp32_rom_syscalls", esp32_rom_syscall_tests},
+        {"esp8266_rom_crypto", esp8266_rom_crypto_tests},
         {"esp_timing", esp_timing_tests},
         {"esp_clocked_devices", esp_clocked_device_tests},
         {"esp8266_radio", esp8266_radio_tests},
         {"esp_wifi_acceptance", esp_wifi_acceptance_tests},
+        {"esp_wifi_receiver", esp_wifi_receiver_tests},
+        {"esp_wifi_crypto", esp_wifi_crypto_tests},
         {"esp_spi", esp_spi_tests},
         {"esp_interrupts", esp_interrupt_tests},
         {"esp_exceptions", esp_exception_tests},
@@ -88,6 +112,15 @@ int main(int argc, char **argv)
         {"esp_resets", esp_reset_tests},
         {"esp_psram", esp_psram_tests},
         {"esp_gpio", esp_gpio_tests},
+        {"esp_rom_gpio", esp_rom_gpio_tests},
+        {"esp32_ledc", esp32_ledc_tests},
+        {"esp32_i2c", esp32_i2c_tests},
+        {"esp32_spi", esp32_spi_tests},
+        {"esp32_spi_dma", esp32_spi_dma_tests},
+        {"esp8266_hspi", esp8266_hspi_tests},
+        {"esp_adc", esp_adc_tests},
+        {"esp32_adc2", esp32_adc2_tests},
+        {"esp32_wifi_dma", esp32_wifi_dma_tests},
         {"esp_memory", esp_memory_tests},
         {"esp_acceptance", esp_acceptance_tests},
         {"esp8266_timers", esp8266_timer_tests},
@@ -102,13 +135,20 @@ int main(int argc, char **argv)
         {"esp_wifi", esp_wifi_tests},
         {"esp32_analog", esp32_analog_tests},
         {"esp32_phy", esp32_phy_tests},
+        {"esp32_bluetooth", esp32_bluetooth_tests},
+        {"esp32_ble_radio", esp32_ble_radio_tests},
+        {"esp32_ble_machine", esp32_ble_machine_tests},
         {"esp_rf_math", esp_rf_math_tests},
+        {"esp32s3", esp32s3_tests},
         {"rom_image", rom_image_tests},
         {"gpio", gpio_selftests},
         {"periph", periph::periph_selftests},
         {"tuyamcu", tuyamcu::tuyamcu_selftests},
         {"blecore", blecore_selftests},
         {"wpa2", wpa2::wpa2_selftests},
+        {"wpa2_ccmp", wpa2_ccmp_tests},
+        {"wpa2_tkip", wpa2_tkip_tests},
+        {"wpa2_supplicant", wpa2::wpa2_supplicant_tests},
         {"wifimac", wifimac_selftests},
         {"wifipeer", wifipeer_selftests},
         {"netstack", netstack::netstack_selftests},

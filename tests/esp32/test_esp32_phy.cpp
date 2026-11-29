@@ -8,6 +8,26 @@ int esp32_phy_tests()
 #define PHY_CHECK(x) do{++checks;if(!(x)){printf("[FAIL] ESP32 PHY line %d: %s\n",__LINE__,#x);return -1;}}while(0)
     PHY_CHECK(read(r,0x3ff5c01c,value)==OK);
     PHY_CHECK(!agc_enabled(r));
+    PHY_CHECK(primary_channel(r,2422000)==3);
+    r[0x3ff00024]=4;
+    PHY_CHECK(write(r,0x6001d000,0,error)==OK);
+    PHY_CHECK(write(r,0x6001cc0c,0,error)==OK);
+    PHY_CHECK(primary_channel(r,2422000)==1); /* channel1 + secondary5 */
+    PHY_CHECK(primary_channel(r,2422499)==1); /* oscillator tolerance */
+    PHY_CHECK(write(r,0x3ff5cc0c,1,error)==OK);
+    PHY_CHECK(primary_channel(r,2422000)==5); /* channel5 + secondary1 */
+    PHY_CHECK(primary_channel(r,2462000)==13); /* upper valid primary */
+    PHY_CHECK(primary_channel(r,2472000)==0); /* secondary would be outside band */
+    PHY_CHECK(primary_channel(r,2484000)==0); /* channel14 cannot bond */
+    PHY_CHECK(primary_channel(r,2412000)==0); /* lower secondary is outside band */
+    PHY_CHECK(primary_channel(r,0)==0 && primary_channel(r,0xffffffffu)==0);
+    PHY_CHECK(write(r,0x3ff5d000,64,error)==OK);
+    PHY_CHECK(primary_channel(r,2422000)==3); /* explicit HT20-center mode */
+    PHY_CHECK(write(r,0x3ff5d000,0,error)==OK);
+    r[0x3ff00024]=8;
+    PHY_CHECK(primary_channel(r,2422000)==0); /* reserved bandwidth encoding */
+    r[0x3ff00024]=0;
+    PHY_CHECK(primary_channel(r,2484000)==14);
     /* Real libphy disable_wifi_agc: threshold127, latch bit26, mode0, hold. */
     PHY_CHECK(write(r,0x3ff5c01c,0x007f00bf,error)==OK);
     PHY_CHECK(write(r,0x6001c038,0x04000000,error)==OK);
@@ -328,10 +348,107 @@ int esp32_phy_tests()
     PHY_CHECK(read(r,0x3ff7101c,value)==OK && value==1000);
     PHY_CHECK(!(value&0x80000000u));
     PHY_CHECK(write(r,0x3ff7121c,0x80000000u,error,625000)==OK);
-    PHY_CHECK(read(r,0x3ff7121c,value)==OK && value==2000);
+    PHY_CHECK(read(r,0x3ff7121c,value)==OK && value==1000);
     PHY_CHECK(!(value&0x80000000u));
+    PHY_CHECK(read(r,0x3ff71220,value)==OK && value==624);
+    PHY_CHECK(write(r,0x3ff7101c,0x80000000u,error,312)==OK);
+    PHY_CHECK(read(r,0x3ff7101c,value)==OK && value==0);
+    PHY_CHECK(read(r,0x3ff71020,value)==OK && value==312);
+    PHY_CHECK(write(r,0x3ff7101c,0x80000000u,error,313)==OK);
+    PHY_CHECK(read(r,0x3ff7101c,value)==OK && value==1);
+    PHY_CHECK(read(r,0x3ff71020,value,999)==OK && value==311); // latched
+    PHY_CHECK(write(r,0x3ff7121c,0x80000000u,error,624)==OK);
+    PHY_CHECK(read(r,0x3ff7121c,value)==OK && value==0);
+    PHY_CHECK(read(r,0x3ff71220,value)==OK && value==0);
+    PHY_CHECK(write(r,0x3ff7121c,0x80000000u,error,625)==OK);
+    PHY_CHECK(read(r,0x3ff7121c,value)==OK && value==1);
+    PHY_CHECK(read(r,0x3ff71220,value)==OK && value==624);
+    const u64 wrap=(u64(1)<<27)*625;
+    PHY_CHECK(write(r,0x3ff7101c,0x80000000u,error,wrap)==OK);
+    PHY_CHECK(read(r,0x3ff7101c,value)==OK && value==0);
+    PHY_CHECK(write(r,0x3ff7121c,0x80000000u,error,wrap)==OK);
+    PHY_CHECK(read(r,0x3ff7121c,value)==OK && value==0);
     PHY_CHECK(read(r,0x3ff71004,value)==OK && value==0x08000b00);
     PHY_CHECK(read(r,0x3ff71204,value)==OK && value==0x08000900);
+    for(unsigned core=0;core<2;++core) {
+        const u32 base=0x3ff71000+core*0x200,alias=0x60031000+core*0x200;
+        PHY_CHECK(write(r,base+0xc,0x1234,error,1000)==OK);
+        PHY_CHECK(write(r,base+0x1c,0x80000000,error,1000)==OK);
+        u32 clock=0,fine=0;
+        PHY_CHECK(read(r,base+0x1c,clock,1000)==OK);
+        PHY_CHECK(read(r,base+0x20,fine,1000)==OK);
+        PHY_CHECK(write(r,alias,0x8000700c,error,1000)==OK);
+        PHY_CHECK(read(r,base,value,1000)==OK && value==0x700c);
+        PHY_CHECK(read(r,base+0xc,value,1000)==OK && value==0x1234);
+        PHY_CHECK(read(r,base+0x1c,value,2000)==OK && value==clock);
+        PHY_CHECK(read(r,base+0x20,value,2000)==OK && value==fine);
+        const u32 other=0x3ff71000+(1-core)*0x200;
+        r[base+0x10]=0x87;r[other+0x10]=0x55;
+        PHY_CHECK(write(r,alias+0x18,0x82,error,2000)==OK);
+        PHY_CHECK(read(r,base+0x10,value,2000)==OK && value==5);
+        PHY_CHECK(read(r,alias+0x18,value,2000)==OK && value==0);
+        PHY_CHECK(write(r,base+0x18,0x82,error,2000)==OK);
+        PHY_CHECK(write(r,base+0x18,0,error,2000)==OK);
+        PHY_CHECK(read(r,base+0x10,value,2000)==OK && value==5);
+        PHY_CHECK(r[other+0x10]==0x55);
+        PHY_CHECK(write(r,base+0x10,0xffffffff,error,2000)==ERROR);
+        PHY_CHECK(read(r,base+0x10,value,2000)==OK && value==5);
+        PHY_CHECK(write(r,base+0x18,0xffffffff,error,2000)==OK);
+        PHY_CHECK(read(r,base+0x10,value,2000)==OK && value==0);
+        PHY_CHECK(read(r,base+0xc,value,2000)==OK && value==0x1234);
+    }
+    /* Timing-generator reset is distinct from master reset. Each controller
+     * gets its own zero-based clock, including a 64-bit host-time origin. */
+    for(unsigned core=0;core<2;++core) {
+        const u32 base=0x3ff71000+core*0x200,other=0x3ff71000+(1-core)*0x200;
+        const u64 origin=(u64(1)<<32)+1234+core*1000;
+        r[other+0x1c]=12345;r[other+0x20]=99;
+        PHY_CHECK(write(r,base,0x4000700c,error,origin)==OK);
+        PHY_CHECK(read(r,base,value,origin)==OK && value==0x700c);
+        PHY_CHECK(read(r,base+0x1c,value,origin)==OK && value==0);
+        PHY_CHECK(read(r,base+0x20,value,origin)==OK && value==624);
+        PHY_CHECK(r[other+0x1c]==12345 && r[other+0x20]==99);
+        PHY_CHECK(write(r,base+0x1c,0x80000000,error,origin+625)==OK);
+        PHY_CHECK(read(r,base+0x1c,value,origin+625)==OK && value==(core?1u:2u));
+        PHY_CHECK(read(r,base+0x20,value,origin+625)==OK && value==624);
+        PHY_CHECK(write(r,base,0x8000700c,error,origin+700)==OK);
+        PHY_CHECK(write(r,base+0x1c,0x80000000,error,origin+1250)==OK);
+        PHY_CHECK(read(r,base+0x1c,value,origin+1250)==OK && value==(core?2u:4u));
+    }
+    /* DPORT Wi-Fi MAC reset cannot reset the independent RW Bluetooth MAC. */
+    r[0x3ff000d0]=4;
+    PHY_CHECK(write(r,0x3ff7100c,0x1357,error)==OK);
+    PHY_CHECK(write(r,0x3ff7120c,0x2468,error)==OK);
+    PHY_CHECK(write(r,0x3ff73084,0x80000000u,error)==ERROR);
+    reset_mac(r);
+    PHY_CHECK(read(r,0x3ff7100c,value)==OK && value==0x1357);
+    PHY_CHECK(read(r,0x3ff7120c,value)==OK && value==0x2468);
+    r[0x3ff000d0]=512;
+    PHY_CHECK(write(r,0x3ff7100c,0xffff,error)==ERROR);
+    PHY_CHECK(write(r,0x3ff7120c,0xffff,error)==ERROR);
+    /* Wi-Fi-only coex_bt_high_prio writes these controls while BT is held
+     * in reset. Both APB aliases work; active controller writes still fail. */
+    PHY_CHECK(write(r,0x600310d0,0x12345678,error)==OK);
+    PHY_CHECK(write(r,0x60031300,0x000000c3,error)==OK);
+    PHY_CHECK(read(r,0x3ff710d0,value)==OK && value==0x12345678);
+    PHY_CHECK(read(r,0x3ff71300,value)==OK && value==0x000000c3);
+    PHY_CHECK(write(r,0x3ff710d0,0x12345608,error)==OK);
+    PHY_CHECK(write(r,0x3ff71300,3,error)==OK);
+    PHY_CHECK(read(r,0x600310d0,value)==OK && value==0x12345608);
+    PHY_CHECK(read(r,0x60031300,value)==OK && value==3);
+    PHY_CHECK(write(r,0x3ff73084,0x80000000u,error)==OK);
+    reset_bluetooth(r,10000);
+    PHY_CHECK(read(r,0x3ff7100c,value)==OK && value==0);
+    PHY_CHECK(read(r,0x3ff7120c,value)==OK && value==0);
+    PHY_CHECK(read(r,0x3ff710d0,value)==OK && value==0);
+    PHY_CHECK(read(r,0x3ff71300,value)==OK && value==0);
+    PHY_CHECK(read(r,0x3ff73084,value)==OK && value==0x80000000u);
+    r[0x3ff000d0]=0;reset_bluetooth(r,20000);
+    PHY_CHECK(write(r,0x3ff7101c,0x80000000u,error,20625)==OK);
+    PHY_CHECK(read(r,0x3ff7101c,value)==OK && value==2);
+    reset_mac(r);
+    PHY_CHECK(write(r,0x3ff7101c,0x80000000u,error,21250)==OK);
+    PHY_CHECK(read(r,0x3ff7101c,value)==OK && value==4);
 #undef PHY_CHECK
     return checks;
 }

@@ -13,8 +13,13 @@ static const int IE_RSN = 48;
 
 extern const Bytes &RSN_IE_BODY();
 extern const Bytes &RSN_IE();
+/* CCMP pairwise/PSK, with selectable CCMP or TKIP group protection. */
+const Bytes &group_rsn_ie(bool tkip);
 
 Bytes pmk(const Bytes &passphrase, const Bytes &ssid);
+/* Passphrase (8..63 non-NUL bytes) or a 32-byte PSK encoded as 64 hex digits.
+ * Invalid credentials return an empty key. pmk() remains the PBKDF2 primitive. */
+Bytes credential_key(const Bytes &credential, const Bytes &ssid);
 Bytes prf(const Bytes &key, const Bytes &label, const Bytes &data, int nbytes);
 void ptk(const Bytes &master, const Bytes &aa, const Bytes &spa, const Bytes &anonce, const Bytes &snonce,
          Bytes &kck, Bytes &kek, Bytes &tk);
@@ -32,19 +37,24 @@ struct EapolKey {
     u16 key_len;
     u64 replay;
     Bytes nonce;
+    Bytes rsc;
     Bytes mic;
     Bytes key_data;
     Bytes frame;
     bool pairwise, has_mic, ack, secure, install;
-    EapolKey() : valid(false) {}
+    EapolKey() : valid(false), key_info(0), key_len(0), replay(0),
+        pairwise(false), has_mic(false), ack(false), secure(false), install(false) {}
 };
 EapolKey parse_eapol_key(const Bytes &data);
 
 class Authenticator {
 public:
+    /* group_rsc is the current 48-bit transmit counter of a reused GTK. A
+     * joining station receives this authenticated replay floor in message 3. */
     Authenticator(const std::string &passphrase, const std::string &ssid, const Bytes &ap_mac,
                   const Bytes &sta_mac, const Bytes *anonce = 0, const Bytes *gtk = 0,
-                  void (*log)(void *, const std::string &) = 0, void *log_ctx = 0);
+                  void (*log)(void *, const std::string &) = 0, void *log_ctx = 0,
+                  bool group_tkip = false, u64 group_rsc = 0);
     Bytes start();
     /* returns reply (empty = none); sets has_reply */
     Bytes on_message(const Bytes &data, bool &has_reply);
@@ -59,6 +69,8 @@ private:
     Bytes master_, aa_, spa_;
     u64 replay_;
     Bytes snonce_, kck_, kek_;
+    bool group_tkip_;
+    u64 group_rsc_;
     void (*log_)(void *, const std::string &);
     void *log_ctx_;
 };

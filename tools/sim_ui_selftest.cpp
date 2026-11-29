@@ -648,8 +648,18 @@ static int selftests_body()
     ui.optv("rom_path")->set("esp32_rev0_rom.elf");
     CHECK(ui.collect_cfg(cfg, err) && cfg.rom_path == "esp32_rev0_rom.elf",
           "the silicon ROM path reaches the backend run configuration");
-    ui.optv("rom_path")->set("");
+    ui.set_option_bool("rom_hle", true);
+    CHECK(!ui.collect_cfg(cfg, err) && has(err, "ROM HLE"),
+          "ROM HLE acceleration is rejected on Beken chips");
     std::string previous_chip = ui.var_chip.get();
+    ui.var_chip.set("ESP32");
+    CHECK(ui.collect_cfg(cfg, err) && cfg.rom_hle && cfg.rom_path == "esp32_rev0_rom.elf",
+          "ESP32 accepts ROM HLE acceleration when a silicon ROM image is set");
+    ui.optv("rom_path")->set("");
+    CHECK(!ui.collect_cfg(cfg, err) && has(err, "silicon ROM"),
+          "ROM HLE acceleration requires a silicon ROM image");
+    ui.set_option_bool("rom_hle", false);
+    CHECK(!ui.var_hex.getb(), "Config options beyond 17 do not corrupt adjacent UI variables");
     ui.var_chip.set("ESP8266");
     ui.optv("xtal_mhz")->set("24");
     CHECK(ui.collect_cfg(cfg, err) && cfg.xtal_mhz == 24,
@@ -700,6 +710,17 @@ static int selftests_body()
         CHECK(esp->gpio_slot(chip ? 39 : 16) == (chip ? 39 : 16),
               "ESP GPIO numbers remain native through the GUI adapter");
         CHECK(!esp->run_error(err), "the synthetic ESP firmware halts without a backend error");
+        if (chip) {
+            CHECK(esp->has_adc_input(), "ESP32 GUI adapter exposes live ADC input support");
+            PeerArgs pa;
+            pa.role = "sta";
+            int fwd_port = free_tcp_port();
+            pa.forwards.push_back(std::make_pair(fwd_port, 80));
+            CHECK(esp->attach_wifi_peer(pa, err) && esp->forward_listening(),
+                  "ESP32 GUI adapter attaches Wi-Fi peer and opens configured port forward");
+            esp->close_network();
+            CHECK(!esp->forward_listening(), "close_network releases the ESP32 port forward");
+        }
         delete esp;
         ui.out1.clear(); ui.out2.clear();
     }
@@ -1523,6 +1544,28 @@ static int selftests_body()
         ui.thread_mode = 0;
         ui.tuya_config = TuyaCfg();
         ui.run_tuya_config = TuyaCfg();
+
+        /* ESP32 12-bit and millivolt ADC input controls: */
+        std::string prev_chip = ui.var_chip.get();
+        bool prev_wifi = ui.optb("wifi");
+        ui.var_chip.set("ESP32");
+        ui.chip_changed();
+        ui.var_adc_ch.set("ADC1_CH2 (GPIO38)");
+        ui.var_adc_val.set("1557mV");
+        ui.apply_adc_input();
+        CHECK(ui.adc_voltage_overrides[2] == 1557 && has(ui.var_state.get(), "ADC1_CH2(GPIO38) set to 1557 mV")
+                  && has(ui.var_adc.get(), "ADC1_CH2(GPIO38)=1557mV"),
+              "ESP32 Set ADC parses millivolt sensor inputs and updates the ADC summary");
+        ui.var_adc_ch.set("ADC2_CH0 (GPIO4)");
+        ui.var_adc_val.set("3000");
+        ui.apply_adc_input();
+        CHECK(ui.adc_overrides[16] == 3000 && has(ui.var_state.get(), "ADC2_CH0(GPIO4) set to 3000"),
+              "ESP32 Set ADC parses 12-bit ADC2 raw codes");
+        ui.adc_overrides.clear();
+        ui.adc_voltage_overrides.clear();
+        ui.var_chip.set(prev_chip);
+        ui.chip_changed();
+        ui.set_option_bool("wifi", prev_wifi);
     }
 
     delete uip;

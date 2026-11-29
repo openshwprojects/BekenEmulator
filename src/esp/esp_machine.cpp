@@ -1,10 +1,14 @@
 #include "esp/esp_machine.h"
+#include "esp/esp_rom_gpio.h"
 #include "esp8266/esp8266_wdev.h"
+#include "esp8266/esp8266_rom_phy.h"
+#include "esp8266/esp8266_rom_crypto.h"
 #include "crypto_prims.h"
 
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <algorithm>
 
 namespace {
 struct MemoryRange { u32 base, size; bool executable; };
@@ -17,6 +21,32 @@ const MemoryRange esp32_ram[] = {
     {0x3ffae000u, 0x52000u, false}, {0x40070000u, 0x50000u, true},
     {0x400c0000u, 0x2000u, true}, {0x50000000u, 0x2000u, true}
 };
+/* ESP32-S3 512 KiB internal SRAM (SRAM0 32 KiB + SRAM1 416 KiB + SRAM2 64 KiB)
+ * stored contiguously at 0x40370000..0x403effff:
+ * - IRAM 0x40370000..0x403dffff accesses SRAM0+SRAM1 directly (0x403e0000.. is unmapped).
+ * - DRAM 0x3fc88000..0x3fcfffff aliases linearly to 0x40378000..0x403effff (SRAM1+SRAM2).
+ * RTC SLOW 0x50000000..0x50001fff also aliases at 0x60021000..0x60022fff; RTC FAST is 0x600fe000. */
+const MemoryRange esp32s3_ram[] = {
+    {0x40370000u, 0x80000u, true},
+    {0x50000000u, 0x2000u, true},
+    {0x600fe000u, 0x2000u, true}
+};
+bool esp32s3_translate(u32 address, unsigned size, bool instruction, u32 &physical)
+{
+    if (address < 0x403f0000u && (u64)address + size > 0x403e0000ull) return false;
+    if (address >= 0x3fc88000u && address < 0x3fd00000u) {
+        if (instruction || (u64)address + size > 0x3fd00000ull) return false;
+        physical = 0x40378000u + (address - 0x3fc88000u);
+        return true;
+    }
+    if (address >= 0x60021000u && address < 0x60023000u) {
+        if (instruction || (u64)address + size > 0x60023000ull) return false;
+        physical = 0x50000000u + (address - 0x60021000u);
+        return true;
+    }
+    physical = address;
+    return true;
+}
 /* ESP32 SRAM1 is dual ported. Its DRAM and IRAM buses address words in
  * opposite order, while retaining byte order within a word. Keep the IRAM
  * view as the physical storage (ESP-IDF SOC_DIRAM_INVERTED). */
@@ -43,120 +73,13 @@ int esp32_flash_entry(u32 address)
         return 192 + ((address & 0x3fffff) >> 16);
     return -1;
 }
-u32 esp_crc32_le_buf(u32 init, const u8 *buf, size_t len)
-{
-    u32 crc = ~init;
-    for (size_t i = 0; i < len; ++i) {
-        crc ^= buf[i];
-        for (unsigned bit = 0; bit < 8; ++bit)
-            crc = (crc >> 1) ^ ((crc & 1) ? 0xedb88320u : 0);
-    }
-    return ~crc;
-}
-u8 obk_crc8_unsigned(const u8 *data, size_t len)
-{
-    u8 crc = 0;
-    for (size_t i = 0; i < len; ++i) {
-        u8 extract = data[i];
-        for (unsigned k = 0; k < 8; ++k) {
-            u8 sum = (crc ^ extract) & 0x01u;
-            crc >>= 1;
-            if (sum) crc ^= 0x8cu;
-            extract >>= 1;
-        }
-    }
-    return crc;
-}
-bool has_obk_cfg_at(const Bytes &flash, size_t off)
-{
-    return off + 0x0e00 <= flash.size() &&
-           flash[off] == 'C' && flash[off + 1] == 'F' && flash[off + 2] == 'G' &&
-           rd32le((const u8 *)&flash[off + 4]) == 5u;
-}
-void init_esp_nvs_partition(Bytes &flash)
-{
-    if (flash.size() < 0x9000) return;
-    u32 nvs_offset = 0, nvs_size = 0;
-    for (size_t off = 0x8000; off + 32 <= 0x8c00 && off + 32 <= flash.size(); off += 32) {
-        const u8 *ent = (const u8 *)&flash[off];
-        u16 magic = rd16le(ent);
-        if (magic == 0xebeb || magic == 0xffff) break;
-        if (magic != 0x50aa) break;
-        if (ent[2] == 1 && ent[3] == 2) {
-            nvs_offset = rd32le(ent + 4);
-            nvs_size = rd32le(ent + 8);
-            break;
-        }
-    }
-    if (!nvs_offset || nvs_size < 0x1000 || (u64)nvs_offset + nvs_size > flash.size())
-        return;
-    size_t cfg_off = (size_t)-1;
-    const size_t candidates[] = { (size_t)nvs_offset, 0x1e1000u, 0x1d1000u, 0x1fc000u };
-    for (unsigned i = 0; i < sizeof(candidates) / sizeof(candidates[0]); ++i) {
-        if (has_obk_cfg_at(flash, candidates[i])) {
-            cfg_off = candidates[i];
-            break;
-        }
-    }
-    if (cfg_off != (size_t)-1) {
-        Bytes cfg = flash.substr(cfg_off, 0x0e00);
-        cfg[3] = (char)obk_crc8_unsigned((const u8 *)cfg.data() + 4, 0x0e00 - 4);
-        memset(&flash[nvs_offset], 0xff, nvs_size);
-        u8 *page = (u8 *)&flash[nvs_offset];
-        static const u8 page_hdr[32] = {
-            0xfe,0xff,0xff,0xff, 0x00,0x00,0x00,0x00, 0xfe,0xff,0xff,0xff, 0xff,0xff,0xff,0xff,
-            0xff,0xff,0xff,0xff, 0xff,0xff,0xff,0xff, 0xff,0xff,0xff,0xff, 0x84,0x2d,0xba,0xb9
-        };
-        static const u8 entry_ns[32] = {
-            0x00,0x01,0x01,0xff, 0xf1,0x27,0xca,0xdf, 'c','o','n','f','i','g',0x00,0x00,
-            0x00,0x00,0x00,0x00, 0x00,0x00,0x00,0x00, 0x01,0xff,0xff,0xff, 0xff,0xff,0xff,0xff
-        };
-        static const u8 entry_bootc[32] = {
-            0x01,0x04,0x01,0xff, 0xa7,0x2f,0xae,0x22, 'b','o','o','t','c',0x00,0x00,0x00,
-            0x00,0x00,0x00,0x00, 0x00,0x00,0x00,0x00, 0x01,0x00,0x00,0x00, 0xff,0xff,0xff,0xff
-        };
-        static const u8 entry_blob_idx[32] = {
-            0x01,0x48,0x01,0xff, 0xbb,0x3e,0x4f,0x7e, 'c','f','g',0x00,0x00,0x00,0x00,0x00,
-            0x00,0x00,0x00,0x00, 0x00,0x00,0x00,0x00, 0x00,0x0e,0x00,0x00, 0x01,0x00,0xff,0xff
-        };
-        memcpy(page + 0x0000, page_hdr, 32);
-        memset(page + 0x0020, 0xaa, 29);
-        memcpy(page + 0x0040, entry_ns, 32);
-        memcpy(page + 0x0060, entry_bootc, 32);
-        u8 *blob_hdr = page + 0x0080;
-        memset(blob_hdr, 0x00, 32);
-        blob_hdr[0] = 0x01; /* ns = 1 */
-        blob_hdr[1] = 0x42; /* NVS_TYPE_BLOB_DATA */
-        blob_hdr[2] = 0x71; /* span = 113 entries (1 + 3584/32) */
-        blob_hdr[3] = 0x00; /* chunk_index = 0 */
-        blob_hdr[8] = 'c'; blob_hdr[9] = 'f'; blob_hdr[10] = 'g';
-        blob_hdr[24] = 0x00; blob_hdr[25] = 0x0e; /* size = 0x0e00 */
-        blob_hdr[26] = 0xff; blob_hdr[27] = 0xff;
-        u32 data_crc = esp_crc32_le_buf(0xffffffffu, (const u8 *)cfg.data(), 0x0e00);
-        wr32le(blob_hdr + 28, data_crc);
-        u8 crc_input[28];
-        memcpy(crc_input, blob_hdr, 4);
-        memcpy(crc_input + 4, blob_hdr + 8, 24);
-        u32 hdr_crc = esp_crc32_le_buf(0xffffffffu, crc_input, 28);
-        wr32le(blob_hdr + 4, hdr_crc);
-        memcpy(page + 0x00a0, cfg.data(), 0x0e00);
-        memcpy(page + 0x0ea0, entry_blob_idx, 32);
-    } else {
-        bool all_zero = true;
-        for (u32 i = 0; i < nvs_size; ++i) {
-            if (flash[nvs_offset + i] != '\0') { all_zero = false; break; }
-        }
-        if (all_zero)
-            memset(&flash[nvs_offset], 0xff, nvs_size);
-    }
-}
 enum RomOp {
     ROM_COPY, ROM_SET, ROM_ZERO, ROM_COMPARE, ROM_LENGTH, ROM_STRCMP,
     ROM_STRNCMP, ROM_STRCPY, ROM_STRNCPY, ROM_PUTC, ROM_PRINTF,
     ROM_FLASH_READ, ROM_FLASH_WRITE, ROM_FLASH_ERASE, ROM_DELAY,
     ROM_CPU_FREQ, ROM_SET_FREQ, ROM_CACHE_ON, ROM_CACHE_OFF,
     ROM_UART_DIV, ROM_GET_CCOUNT, ROM_SRAND, ROM_RAND, ROM_RESET_REASON,
-    ROM_UDIV, ROM_UMOD, ROM_SDIV, ROM_INSTALL_PUTC, ROM_UART_PRINTF,
+    ROM_UDIV, ROM_UMOD, ROM_SDIV, ROM_ABS, ROM_INSTALL_PUTC, ROM_UART_PRINTF,
     ROM_FLASH_READ_DATA,
     ROM_FLOAT_SI_SF, ROM_FLOAT_UNS_SF, ROM_FIX_UNS_SF_SI,
     ROM_ADD_SF, ROM_SUB_SF, ROM_MUL_SF, ROM_STRSTR, ROM_UMULSIDI3,
@@ -164,12 +87,12 @@ enum RomOp {
     ROM_EXTEND_SF_DF, ROM_TRUNC_DF_SF, ROM_ADD_DF, ROM_SUB_DF, ROM_MUL_DF, ROM_DIV_DF,
     ROM_MUL_DI, ROM_DIV_DI, ROM_UDIV_DI, ROM_UMOD_DI,
     ROM_SMOD, ROM_CLZSI2, ROM_ASHLDI3, ROM_ASHRDI3, ROM_LSHRDI3,
-    ROM_MD5_INIT, ROM_MD5_UPDATE, ROM_MD5_FINAL,
+    ROM_MD5_INIT, ROM_MD5_UPDATE, ROM_MD5_FINAL, ROM_8266_CRYPTO,
     ROM_SHA_ENABLE, ROM_SHA_DISABLE,
     ROM_CRC32_LE, ROM_CRC32_BE,
     ROM_LLDESC_BUILD_CHAIN, ROM_LLDESC_SET_OWNER, ROM_LLDESC_NUM2LINK,
     ROM_SPI_IDLE, ROM_SPI_READ_STATUS, ROM_SPI_WRITE_STATUS,
-    ROM_SPI_WRITE_ENABLE, ROM_SPI_NOOP, ROM_TRUE, ROM_BSWAP32, ROM_BSWAP64,
+    ROM_SPI_WRITE_ENABLE, ROM_SPI_NOOP, ROM_TRUE, ROM_BSWAP32, ROM_BSWAP64, ROM_GPIO,
     ROM_CACHE_MMU_SET, ROM_CACHE_SRAM_MMU_SET, ROM_MMU_INIT, ROM_PHY_GET_ROMFUNCS, ROM_FLASH_ERASE_DATA,
     ROM_FLASH_WRITE_DATA, ROM_IO_VPRINTF, ROM_SET_INTLEVEL, ROM_RESTORE_INTLEVEL,
     ROM_SET_APPCPU_BOOT_ADDR, ROM_INTR_MATRIX_SET, ROM_QSORT,
@@ -178,12 +101,16 @@ enum RomOp {
     ROM_STRNLEN, ROM_STRSPN, ROM_STRCASESTR, ROM_STRDUP, ROM_SCCL,
     ROM_ATOI, ROM_STRTOL_R, ROM_STRTOUL_R, ROM_MOD_DI, ROM_CTZDI2,
     ROM_POPCOUNTSI2, ROM_ROUNDUP2, ROM_CRC8, ROM_UART_RX_ONE_CHAR,
-    ROM_SOFTWARE_RESET, ROM_FLOAT_DI_SF, ROM_FLOAT_UND_SF, ROM_FLOAT_DI_DF,
+    ROM_SOFTWARE_RESET, ROM_FLOAT_DI_SF, ROM_FLOAT_UND_SF, ROM_FLOAT_DI_DF, ROM_FLOAT_UND_DF,
     ROM_FIX_DF_DI, ROM_CMP_DF_LT, ROM_CMP_DF_GT, ROM_UNORD_DF,
-    ROM_SETJMP, ROM_LONGJMP, ROM_ASCII_WCTOMB, ROM_SYSCALL_STUB,
+    ROM_SETJMP, ROM_LONGJMP, ROM_ASCII_WCTOMB, ROM_SYSCALL_STUB, ROM_SYSCALL_NONREENT,
     ROM_SFP, ROM_SFVWRITE_R, ROM_SWRITE, ROM_SREFILL_R, ROM_LOCALECONV_R,
     ROM_STRCASECMP, ROM_STRNCASECMP, ROM_STRLCAT, ROM_STRTOL, ROM_STRTOUL, ROM_NEGSF2,
-    ROM_PHY_PLL_CAP, ROM_PHY_FREQ2CHAN
+    ROM_PHY_PLL_CAP, ROM_PHY_FREQ2CHAN, ROM_8266_I2C_READ, ROM_8266_I2C_WRITE,
+    ROM_8266_I2C_READ_MASK, ROM_8266_I2C_WRITE_MASK, ROM_8266_PBUS_FORCE_TEST,
+    ROM_8266_PBUS_TX_OFF, ROM_8266_PBUS_WORKMODE, ROM_8266_TX_MAC_ENABLE,
+    ROM_8266_ANALOG_SEQUENCE, ROM_8266_PHY_REGISTER, ROM_8266_SAR_INIT,
+    ROM_8266_PBUS_READ, ROM_8266_PBUS_MODE, ROM_8266_TX_MAC_DISABLE, ROM_8266_EN_PWDET, ROM_8266_EXCEPTION_HANDLER, ROM_8266_TONE, ROM_8266_POWER_DB, ROM_8266_LINEAR_DB, ROM_8266_CALIBRATION
 };
 struct RomEntry { u32 address; RomOp operation; };
 /* Addresses from Espressif's eagle.rom.addr.v6.ld and esp32.rom*.ld.
@@ -191,6 +118,20 @@ struct RomEntry { u32 address; RomOp operation; };
  * https://github.com/espressif/esp-idf/tree/v4.4/components/esp_rom/esp32/ld
  */
 const RomEntry esp8266_rom[] = {
+    {0x4000b584,ROM_8266_CRYPTO}, /* SHA1Init */
+    {0x4000a364,ROM_8266_CRYPTO}, /* SHA1Transform */
+    {0x4000b5a8,ROM_8266_CRYPTO}, /* SHA1Update */
+    {0x4000b648,ROM_8266_CRYPTO}, /* SHA1Final */
+    {0x4000a2ec,ROM_8266_CRYPTO}, /* sha1_vector */
+    {0x4000b8b4,ROM_8266_CRYPTO}, /* hmac_sha1_vector */
+    {0x4000ba28,ROM_8266_CRYPTO}, /* hmac_sha1 */
+    {0x4000ba48,ROM_8266_CRYPTO}, /* sha1_prf */
+    {0x4000b840,ROM_8266_CRYPTO}, /* pbkdf2_sha1 */
+    {0x40004cd0,ROM_GPIO}, /* gpio_output_set */
+    {0x40004cf0,ROM_GPIO}, /* gpio_input_get */
+    {0x40004d04,ROM_GPIO}, /* gpio_register_set */
+    {0x40004d5c,ROM_GPIO}, /* gpio_register_get */
+    {0x40004d90,ROM_GPIO}, /* gpio_pin_intr_state_set */
     {0x400018b4,ROM_COPY},{0x400018c4,ROM_COPY},{0x4000df48,ROM_COPY},
     {0x4000e04c,ROM_COPY},{0x400006c4,ROM_COPY},
     {0x400018a4,ROM_SET},{0x4000e190,ROM_SET},
@@ -238,7 +179,7 @@ const RomEntry esp8266_rom[] = {
     {0x40004c2c,ROM_SPI_NOOP},
     {0x400048ec,ROM_SPI_NOOP},
     {0x40003f58,ROM_SPI_NOOP},
-    {0x40000454,ROM_SPI_NOOP}, /* _xtos_set_exception_handler */
+    {0x40000454,ROM_8266_EXCEPTION_HANDLER}, /* _xtos_set_exception_handler */
     {0x40000f74,ROM_SPI_NOOP}, /* ets_intr_lock */
     {0x40000f80,ROM_SPI_NOOP}, /* ets_intr_unlock */
     {0x40000f88,ROM_SPI_NOOP}, /* ets_isr_attach */
@@ -261,6 +202,52 @@ const RomEntry esp8266_rom[] = {
     {0x40002a40,ROM_SPI_NOOP}, /* ets_rtc_int_register */
     {0x400025e0,ROM_RESET_REASON}, /* rtc_get_reset_reason */
     {0x40006b08,ROM_PHY_GET_ROMFUNCS}, /* phy_get_romfuncs */
+    {0x40007268,ROM_8266_I2C_READ}, /* rom_i2c_readReg */
+    {0x4000729c,ROM_8266_I2C_READ_MASK}, /* rom_i2c_readReg_Mask */
+    {0x400072d8,ROM_8266_I2C_WRITE}, /* rom_i2c_writeReg */
+    {0x4000730c,ROM_8266_I2C_WRITE_MASK}, /* rom_i2c_writeReg_Mask */
+    {0x4000747c,ROM_8266_PBUS_FORCE_TEST}, /* rom_pbus_force_test */
+    {0x400074d8,ROM_8266_PBUS_READ}, /* rom_pbus_rd */
+    {0x4000737c,ROM_8266_PBUS_MODE}, /* rom_pbus_debugmode */
+    {0x40007410,ROM_8266_PBUS_MODE}, /* rom_pbus_enter_debugmode */
+    {0x40007448,ROM_8266_PBUS_MODE}, /* rom_pbus_exit_debugmode */
+    {0x40007688,ROM_8266_PBUS_MODE}, /* rom_pbus_xpd_rx_off */
+    {0x400076cc,ROM_8266_PBUS_MODE}, /* rom_pbus_xpd_rx_on */
+    {0x40007740,ROM_8266_PBUS_MODE}, /* rom_pbus_xpd_tx_on */
+    {0x400077a0,ROM_8266_PBUS_MODE}, /* rom_pbus_xpd_tx_on__low_gain */
+    {0x40007648,ROM_8266_PBUS_WORKMODE}, /* rom_pbus_workmode */
+    {0x400076fc,ROM_8266_PBUS_TX_OFF}, /* rom_pbus_xpd_tx_off */
+    {0x40006ad4,ROM_8266_TX_MAC_ENABLE}, /* rom_tx_mac_enable */
+    {0x40006a98,ROM_8266_TX_MAC_DISABLE}, /* rom_tx_mac_disable */
+    {0x4000711c,ROM_8266_ANALOG_SEQUENCE}, /* rom_chip_v5_rx_init */
+    {0x4000718c,ROM_8266_ANALOG_SEQUENCE}, /* rom_chip_v5_tx_init */
+    {0x40007868,ROM_8266_ANALOG_SEQUENCE}, /* rom_rfpll_reset */
+    {0x4000781c,ROM_8266_ANALOG_SEQUENCE}, /* rom_rfpll_init */
+    {0x400078dc,ROM_8266_ANALOG_SEQUENCE}, /* rom_rfpll_setfreq */
+    {0x400060c0,ROM_ABS}, /* rom_abs_temp: signed32 NEG/MOVGEZ */
+    {0x400060d0,ROM_8266_PHY_REGISTER}, /* rom_chip_v5_disable_cca */
+    {0x400060ec,ROM_8266_PHY_REGISTER}, /* rom_chip_v5_enable_cca */
+    {0x4000610c,ROM_8266_PHY_REGISTER}, /* rom_chip_v5_sense_backoff */
+    {0x40007804,ROM_8266_PHY_REGISTER}, /* rom_phy_reset_req */
+    {0x40006738,ROM_8266_SAR_INIT}, /* rom_sar_init */
+    {0x400061b8,ROM_8266_EN_PWDET}, /* rom_en_pwdet */
+    {0x4000650c,ROM_8266_TONE}, /* rom_set_txclk_en */
+    {0x40006550,ROM_8266_TONE}, /* rom_set_rxclk_en */
+    {0x400062dc,ROM_8266_POWER_DB}, /* rom_get_fm_sar_dout */
+    {0x40008a70,ROM_8266_CALIBRATION}, /* rom_rfcal_txiq_set_reg */
+    {0x40007bf0,ROM_8266_CALIBRATION}, /* rom_pbus_dco___SA2 */
+    {0x4000615c,ROM_8266_CALIBRATION}, /* rom_dc_iq_est */
+    {0x40006400,ROM_8266_CALIBRATION}, /* rom_iq_est_disable */
+    {0x40006430,ROM_8266_CALIBRATION}, /* rom_iq_est_enable */
+    {0x400067c8,ROM_8266_CALIBRATION}, /* rom_set_loopback_gain */
+    {0x4000678c,ROM_8266_CALIBRATION}, /* rom_set_ana_inf_tx_scale */
+    {0x40008264,ROM_8266_CALIBRATION}, /* rom_rfcal_rxiq_set_reg */
+    {0x400065a4,ROM_8266_CALIBRATION}, /* rom_mhz2ieee */
+    {0x40006a1c,ROM_8266_POWER_DB}, /* rom_txtone_linear_pwr */
+    {0x400063b0,ROM_8266_POWER_DB}, /* rom_get_power_db */
+    {0x40006484,ROM_8266_LINEAR_DB}, /* rom_linear_to_db */
+    {0x400068b4,ROM_8266_TONE}, /* rom_start_tx_tone */
+    {0x4000698c,ROM_8266_TONE}, /* rom_stop_tx_tone */
     {0x400040c0,ROM_FLASH_ERASE_DATA},
     {0x40004174,ROM_FLASH_WRITE_DATA},
     {0x40001f00,ROM_IO_VPRINTF}
@@ -290,23 +277,23 @@ const RomEntry esp32_rom[] = {
     {0x40008710,ROM_SPI_NOOP}, /* ets_efuse_get_8M_clock */
     {0x40008588,ROM_CPU_FREQ}, /* ets_get_detected_xtal_freq */
     {0x40009c20,ROM_SPI_NOOP}, /* gpio_init */
-    {0x40009edc,ROM_SPI_NOOP}, /* rom_gpio_matrix_in */
-    {0x40009f0c,ROM_SPI_NOOP}, /* rom_gpio_matrix_out */
-    {0x40009fdc,ROM_SPI_NOOP}, /* rom_gpio_pad_select_gpio */
-    {0x40009b24,ROM_SPI_NOOP}, /* rom_gpio_output_set */
-    {0x40009b5c,ROM_SPI_NOOP}, /* rom_gpio_output_set_high */
-    {0x40009b88,ROM_SPI_NOOP}, /* rom_gpio_input_get */
-    {0x40009b9c,ROM_SPI_NOOP}, /* rom_gpio_input_get_high */
+    {0x40009edc,ROM_GPIO}, /* rom_gpio_matrix_in */
+    {0x40009f0c,ROM_GPIO}, /* rom_gpio_matrix_out */
+    {0x40009fdc,ROM_GPIO}, /* rom_gpio_pad_select_gpio */
+    {0x40009b24,ROM_GPIO}, /* rom_gpio_output_set */
+    {0x40009b5c,ROM_GPIO}, /* rom_gpio_output_set_high */
+    {0x40009b88,ROM_GPIO}, /* rom_gpio_input_get */
+    {0x40009b9c,ROM_GPIO}, /* rom_gpio_input_get_high */
     {0x40009dd4,ROM_SPI_NOOP}, /* gpio_intr_ack */
     {0x40009e1c,ROM_SPI_NOOP}, /* gpio_intr_ack_high */
     {0x40009e6c,ROM_SPI_NOOP}, /* gpio_intr_handler_register */
     {0x40009cec,ROM_SPI_NOOP}, /* gpio_intr_pending */
     {0x40009cf8,ROM_SPI_NOOP}, /* gpio_intr_pending_high */
-    {0x40009d04,ROM_SPI_NOOP}, /* gpio_pin_intr_state_set */
+    {0x40009d04,ROM_GPIO}, /* gpio_pin_intr_state_set */
     {0x40009eb0,ROM_SPI_NOOP}, /* gpio_pin_wakeup_disable */
     {0x40009e7c,ROM_SPI_NOOP}, /* gpio_pin_wakeup_enable */
-    {0x40009cbc,ROM_SPI_NOOP}, /* gpio_register_get */
-    {0x40009bbc,ROM_SPI_NOOP}, /* gpio_register_set */
+    {0x40009cbc,ROM_GPIO}, /* gpio_register_get */
+    {0x40009bbc,ROM_GPIO}, /* gpio_register_set */
     {0x40008fd0,ROM_SPI_NOOP}, /* uartAttach */
     {0x40009028,ROM_SPI_NOOP}, /* uart_tx_switch */
     {0x40009034,ROM_SPI_NOOP}, /* uart_baudrate_detect */
@@ -372,7 +359,6 @@ const RomEntry esp32_rom[] = {
     {0x40059320,ROM_FFLUSH_R},             /* _fflush_r */
     {0x40001fec,ROM_SPI_NOOP},             /* _fclose_r */
     {0x40001148,ROM_SPI_NOOP},             /* __seofread */
-    {0x40001778,ROM_SPI_NOOP},             /* close */
     {0x4000c244,ROM_MEMCHR},               /* memchr */
     {0x4000c53c,ROM_STRCHR},               /* strchr */
     {0x40001708,ROM_STRRCHR},              /* strrchr */
@@ -440,6 +426,12 @@ const RomEntry esp32_rom[] = {
     {0x4000bd70,ROM_SYSCALL_STUB},         /* _write_r */
     {0x4000bd8c,ROM_SYSCALL_STUB},         /* _lseek_r */
     {0x4000bda8,ROM_SYSCALL_STUB},         /* _read_r */
+    {0x40001778,ROM_SYSCALL_NONREENT},     /* close */
+    {0x4000178c,ROM_SYSCALL_NONREENT},     /* open */
+    {0x400017dc,ROM_SYSCALL_NONREENT},     /* read */
+    {0x400017f4,ROM_SYSCALL_NONREENT},     /* sbrk */
+    {0x40001808,ROM_SYSCALL_NONREENT},     /* times */
+    {0x4000181c,ROM_SYSCALL_NONREENT},     /* write */
     {0x40001e90,ROM_SFP},                  /* __sfp */
     {0x40001e08,ROM_SPI_NOOP},             /* __sfp_lock_acquire */
     {0x40001e14,ROM_SPI_NOOP},             /* __sfp_lock_release */
@@ -469,6 +461,7 @@ const RomEntry esp32_rom[] = {
     {0x4000c8b0,ROM_FLOAT_UND_SF},         /* __floatundisf */
     {0x4000c8c0,ROM_FLOAT_DI_SF},          /* __floatdisf */
     {0x4000c988,ROM_FLOAT_DI_DF},          /* __floatdidf */
+    {0x4000c978,ROM_FLOAT_UND_DF},         /* __floatundidf */
     {0x40002ac4,ROM_FIX_DF_DI},            /* __fixdfdi */
     {0x400636a8,ROM_CMP_DF_LT},            /* __eqdf2 / __nedf2 */
     {0x400636dc,ROM_CMP_DF_GT},            /* __gtdf2 */
@@ -477,17 +470,116 @@ const RomEntry esp32_rom[] = {
     {0x40063790,ROM_CMP_DF_LT},            /* __ltdf2 */
     {0x400637f4,ROM_UNORD_DF}              /* __unorddf2 */
 };
+const RomEntry esp32s3_rom[] = {
+    {0x4000057c,ROM_RESET_REASON}, /* rtc_get_reset_reason */
+    {0x400005d0,ROM_PRINTF},       /* ets_printf */
+    {0x400005dc,ROM_INSTALL_PUTC}, /* ets_install_putc1 */
+    {0x400005e8,ROM_UART_PRINTF},  /* ets_install_uart_printf */
+    {0x400005f4,ROM_INSTALL_PUTC}, /* ets_install_putc2 */
+    {0x40000600,ROM_DELAY},        /* ets_delay_us */
+    {0x40000648,ROM_PUTC},         /* uart_tx_one_char */
+    {0x40000654,ROM_PUTC},         /* uart_tx_one_char2 */
+    {0x40000660,ROM_UART_RX_ONE_CHAR}, /* uart_rx_one_char */
+    {0x40000684,ROM_SPI_NOOP},     /* uartAttach */
+    {0x40000690,ROM_SPI_NOOP},     /* uart_tx_flush */
+    {0x4000069c,ROM_SPI_NOOP},     /* uart_tx_wait_idle */
+    {0x400006b4,ROM_PUTC},         /* ets_write_char_uart */
+    {0x400006c0,ROM_SPI_NOOP},     /* uart_tx_switch */
+    {0x400006d8,ROM_SOFTWARE_RESET}, /* software_reset */
+    {0x400006e4,ROM_SOFTWARE_RESET}, /* software_reset_cpu */
+    {0x40000720,ROM_SET_APPCPU_BOOT_ADDR}, /* ets_set_appcpu_boot_addr */
+    {0x400011e8,ROM_SET},          /* memset */
+    {0x400011f4,ROM_COPY},         /* memcpy */
+    {0x40001200,ROM_COPY},         /* memmove */
+    {0x4000120c,ROM_COMPARE},      /* memcmp */
+    {0x40001218,ROM_STRCPY},       /* strcpy */
+    {0x40001224,ROM_STRNCPY},      /* strncpy */
+    {0x40001230,ROM_STRCMP},       /* strcmp */
+    {0x4000123c,ROM_STRNCMP},      /* strncmp */
+    {0x40001248,ROM_LENGTH},       /* strlen */
+    {0x40001254,ROM_STRSTR},       /* strstr */
+    {0x40001260,ROM_ZERO},         /* bzero */
+    {0x40001344,ROM_MEMCHR},       /* memchr */
+    {0x4000135c,ROM_STRCASECMP},   /* strcasecmp */
+    {0x40001368,ROM_STRCASESTR},   /* strcasestr */
+    {0x40001374,ROM_STRCAT},       /* strcat */
+    {0x4000138c,ROM_STRCHR},       /* strchr */
+    {0x40001398,ROM_STRCSPN},      /* strcspn */
+    {0x400013b0,ROM_STRLCAT},      /* strlcat */
+    {0x400013bc,ROM_STRLCPY},      /* strlcpy */
+    {0x400013d4,ROM_STRNCASECMP},  /* strncasecmp */
+    {0x400013e0,ROM_STRNCAT},      /* strncat */
+    {0x400013f8,ROM_STRNLEN},      /* strnlen */
+    {0x40001404,ROM_STRRCHR},      /* strrchr */
+    {0x4000141c,ROM_STRSPN},       /* strspn */
+    {0x40001458,ROM_ABS},          /* abs */
+    {0x40001464,ROM_DIV_T},        /* div */
+    {0x40001470,ROM_ABS},          /* labs */
+    {0x4000147c,ROM_DIV_T},        /* ldiv */
+    {0x40001488,ROM_QSORT},        /* qsort */
+    {0x400014a0,ROM_RAND},         /* rand */
+    {0x400014ac,ROM_SRAND},        /* srand */
+    {0x400014c4,ROM_ITOA},         /* itoa */
+    {0x400014d0,ROM_ATOI},         /* atoi */
+    {0x400014dc,ROM_ATOI},         /* atol */
+    {0x400014e8,ROM_STRTOL},       /* strtol */
+    {0x400014f4,ROM_STRTOUL},      /* strtoul */
+    {0x40001a40,ROM_CPU_FREQ},     /* ets_get_cpu_frequency */
+    {0x40001a4c,ROM_SET_FREQ},     /* ets_update_cpu_frequency */
+    {0x40001b54,ROM_INTR_MATRIX_SET}, /* intr_matrix_set */
+    {0x40001b9c,ROM_COPY},         /* xthal_bcopy */
+    {0x40001ba8,ROM_COPY},         /* xthal_memcpy */
+    {0x40001bcc,ROM_GET_CCOUNT},   /* xthal_get_ccount */
+    {0x40001c08,ROM_RESTORE_INTLEVEL}, /* _xtos_restore_intlevel */
+    {0x40001c38,ROM_SET_INTLEVEL}, /* _xtos_set_intlevel */
+    {0x40001c5c,ROM_MD5_INIT},     /* MD5Init */
+    {0x40001c68,ROM_MD5_UPDATE},   /* MD5Update */
+    {0x40001c74,ROM_MD5_FINAL},    /* MD5Final */
+    {0x40001c98,ROM_CRC32_LE},     /* crc32_le */
+    {0x40001ca4,ROM_CRC32_BE},     /* crc32_be */
+    {0x40001ce0,ROM_CRC8},         /* esp_crc8 */
+    {0x40005b14,ROM_ROUNDUP2}      /* roundup2 */
+};
+
+/* Hybrid execution probes every native ROM instruction. Keep this lookup
+ * logarithmic, including misses, rather than scanning hundreds of services.
+ * Built before worker threads start, immutable afterward; stable sorting
+ * preserves the original first-match rule for aliases at the same address. */
+class RomLookup {
+    std::vector<RomEntry> entries_;
+    static bool less(const RomEntry &a,const RomEntry &b){return a.address<b.address;}
+public:
+    RomLookup(const RomEntry *entries,size_t count):entries_(entries,entries+count)
+    {std::stable_sort(entries_.begin(),entries_.end(),less);}
+    const RomEntry *find(u32 address) const {
+        size_t low=0,high=entries_.size();
+        while(low<high) {
+            const size_t mid=low+(high-low)/2;
+            if(entries_[mid].address<address)low=mid+1;else high=mid;
+        }
+        return low<entries_.size() && entries_[low].address==address?&entries_[low]:0;
+    }
+};
+const RomLookup esp32_rom_lookup(esp32_rom,sizeof(esp32_rom)/sizeof(*esp32_rom));
+const RomLookup esp32s3_rom_lookup(esp32s3_rom,sizeof(esp32s3_rom)/sizeof(*esp32s3_rom));
+const RomLookup esp8266_rom_lookup(esp8266_rom,sizeof(esp8266_rom)/sizeof(*esp8266_rom));
 }
 
 EspMachine::EspMachine(esp::Chip chip)
-    : chip_(chip), cpu_(*this, chip == esp::CHIP_ESP32), cpu1_(*this, true), interrupts_(cpu_), frc_timers_(cpu_), wifi_dma_(*this),
-      active_core_(0), next_core_(0), app_reset_(true), reset_domain_(RESET_NONE), reset_mask_(0), reset_reason_(0), reset_count_(0), rtc_epoch_us_(0), retired_cpu_instructions_(0), gpio_levels_(0), putc1_(0), rom_calls_(0),
-      delay_us_(0), clock_origin_instructions_(0), clock_skipped_cycles_(0), apb_origin_ticks_(0), apb_origin_delay_us_(0), rtc_wake_us_(0), rtc_calibration_us_(0), esp8266_timer_check_ticks_(0), cpu_mhz_(80), xtal_mhz_(chip==esp::CHIP_ESP8266?26:40), flash_window_(0), random_(1),
-      cache_enabled_(true), stopped_(XTENSA_OK)
+    : chip_(chip), cpu_(*this, chip == esp::CHIP_ESP32 || chip == esp::CHIP_ESP32S3), cpu1_(*this, true), interrupts_(cpu_), s3_interrupts_(cpu_), frc_timers_(cpu_), wifi_dma_(*this),
+      active_core_(0), next_core_(0), app_reset_(true), core_controls_dirty_(true), app_clocked_(false), available_cores_(1), reset_domain_(RESET_NONE), reset_mask_(0), reset_reason_(0), reset_count_(0), rtc_epoch_us_(0), retired_cpu_instructions_(0), has_loaded_image_(false), loaded_bootloader_(false), gpio_levels_(0), gpio_pwm_pins_(0), gpio_pwm_next_apb_(~u64(0)), gpio_pwm_next_us_(~u64(0)), putc1_(0), rom_calls_(0),
+      delay_us_(0), clock_origin_instructions_(0), clock_skipped_cycles_(0), apb_origin_ticks_(0), apb_origin_delay_us_(0), rtc_wake_us_(0), rtc_calibration_us_(0), esp8266_timer_check_ticks_(0), rtc_check_apb_ticks_(0), rtc_check_us_(0), cpu_mhz_(80), xtal_mhz_(chip==esp::CHIP_ESP8266?26:40), flash_window_(0), random_(1),
+      cache_enabled_(true), rom_hle_(false), stopped_(XTENSA_OK)
 {
+    bluetooth_event_us_=~u64(0);ble_enabled_=false;
+    if(chip_==esp::CHIP_ESP32S3) {
+        cpu_.set_config_ids(0xc2f0fffeu,0x23090f1fu);
+        cpu1_.set_config_ids(0xc2f0fffeu,0x23090f1fu);
+    }
     initialize_memory();
     cpu1_.set_processor_id(0xabab);
-    for(unsigned i=0;i<3;++i) uarts_[i].reset(chip_==esp::CHIP_ESP32);
+    for(unsigned i=0;i<2;++i)spi_[i].bind_dma(this);
+    for(unsigned i=0;i<3;++i) uarts_[i].reset(chip_==esp::CHIP_ESP32,false,chip_==esp::CHIP_ESP32S3);
 }
 
 bool EspMachine::set_xtal_frequency(unsigned mhz)
@@ -499,7 +591,8 @@ bool EspMachine::set_xtal_frequency(unsigned mhz)
 
 bool EspMachine::set_psram_size(unsigned bytes)
 {
-    if(bytes && (chip_!=esp::CHIP_ESP32 || (bytes!=0x200000 && bytes!=0x400000 && bytes!=0x800000)))
+    if(bytes && ((chip_!=esp::CHIP_ESP32 && chip_!=esp::CHIP_ESP32S3) ||
+       (bytes!=0x200000 && bytes!=0x400000 && bytes!=0x800000)))
         return false;
     psram_.assign(bytes,'\0');
     return true;
@@ -508,13 +601,21 @@ bool EspMachine::set_psram_size(unsigned bytes)
 void EspMachine::initialize_memory()
 {
     regions_.clear();
-    const MemoryRange *ranges = chip_ == esp::CHIP_ESP32 ? esp32_ram : esp8266_ram;
-    size_t n = chip_ == esp::CHIP_ESP32 ? sizeof(esp32_ram)/sizeof(esp32_ram[0])
-                                      : sizeof(esp8266_ram)/sizeof(esp8266_ram[0]);
+    const MemoryRange *ranges = chip_ == esp::CHIP_ESP32S3 ? esp32s3_ram :
+                                (chip_ == esp::CHIP_ESP32 ? esp32_ram : esp8266_ram);
+    size_t n = chip_ == esp::CHIP_ESP32S3 ? sizeof(esp32s3_ram)/sizeof(esp32s3_ram[0]) :
+               (chip_ == esp::CHIP_ESP32 ? sizeof(esp32_ram)/sizeof(esp32_ram[0])
+                                         : sizeof(esp8266_ram)/sizeof(esp8266_ram[0]));
     for (size_t i=0; i<n; ++i)
         regions_.push_back(Region(ranges[i].base, ranges[i].size, true, ranges[i].executable,
-            chip_==esp::CHIP_ESP32 && ranges[i].base==0x400c0000?1:3)); /* RTC FAST: PRO only */
-    if (chip_ == esp::CHIP_ESP32) {
+            chip_==esp::CHIP_ESP32 && ranges[i].base==0x400c0000?1:3)); /* ESP32 RTC FAST: PRO only */
+    if(chip_==esp::CHIP_ESP8266) {
+        esp8266_rom_phy::initialize(regions_[0].bytes);
+        Region bridge(esp8266_rom_phy::BRIDGE_BASE,0,false,true);
+        bridge.bytes=esp8266_rom_phy::bridge_code();
+        regions_.push_back(bridge);
+    }
+    if (chip_ == esp::CHIP_ESP32 || chip_ == esp::CHIP_ESP32S3) {
         /* Default Xtensa window overflow and underflow exception vectors in mask ROM. */
         Region rom_vectors(0x40000000, 0x400, false, true, 3);
         rom_vectors.bytes.assign(0x400, '\0');
@@ -545,13 +646,27 @@ void EspMachine::initialize_memory()
             0x2d,0x0a, 0x1d,0xf0
         };
         memcpy(&rom_vectors.bytes[0x200], rom_strdup, sizeof(rom_strdup));
+        /* Generated from self-authored esp32/esp32_rom_syscalls.S and
+         * esp32/esp32_rom_qsort.S. Fits in the built-in vector region,
+         * replaced when an external silicon ROM image is supplied. */
+        const Bytes syscalls=H("8cbe004036410081feffe00800bd02cd03dd048d05e008002d0a1df0");
+        rom_vectors.bytes.replace(0x240,syscalls.size(),syscalls);
+        const Bytes qsort_code=H(
+            "368100292139010c120c03591140328330507456930738113025935612076801"
+            "602141061700000020ddc08811c931d941bd07ad06e00800c831d841e61a061b"
+            "334a55460a008d040c1a0c09408a837688119aa79ab6f20a00e20b00f24b00e2"
+            "4a001b99c066c0c077c027bdba86f3ff680167b30a5a7c6d05dd03c6faff0000"
+            "2021418c92582140c2823d0206f8ff001df0");
+        rom_vectors.bytes.replace(0x280,qsort_code.size(),qsort_code);
         regions_.push_back(rom_vectors);
     }
 }
 
 EspMachine::Region *EspMachine::region(u32 address, unsigned size)
 {
-    if (chip_ == esp::CHIP_ESP32 && address >= 0x3ff80000 && address < 0x3ff82000)
+    if (chip_ == esp::CHIP_ESP32S3) {
+        if (!esp32s3_translate(address, size, false, address)) return 0;
+    } else if (chip_ == esp::CHIP_ESP32 && address >= 0x3ff80000 && address < 0x3ff82000)
         address = 0x400c0000 + (address - 0x3ff80000);
     for (size_t i=0; i<regions_.size(); ++i) {
         Region &r = regions_[i];
@@ -560,6 +675,36 @@ EspMachine::Region *EspMachine::region(u32 address, unsigned size)
             return &r;
     }
     return 0;
+}
+
+bool EspMachine::spi_dma_access(u32 address,void *data,unsigned length,bool writing)
+{
+    if(chip_!=esp::CHIP_ESP32 || address<0x3ffae000u ||
+       address>=0x40000000u || length>0x40000000u-address)return false;
+    Region *ram=region(address,length);
+    if(!ram || !ram->writable)return false;
+    Region *alias=0;
+    if((u64)address+length>0x3ffe0000u) {
+        alias=region(0x400a0000u,0x20000u);
+        if(!alias || !alias->writable)return false;
+    }
+    if(!data || !length)return true;
+    u8 *bytes=(u8 *)data;
+    unsigned direct=address<0x3ffe0000u?0x3ffe0000u-address:0;
+    if(direct>length)direct=length;
+    if(direct) {
+        if(writing)memcpy(&ram->bytes[address-ram->base],bytes,direct);
+        else memcpy(bytes,&ram->bytes[address-ram->base],direct);
+    }
+    // SRAM1 is the same storage through its reversed-word DRAM/IRAM views.
+    for(unsigned i=direct;i<length;++i) {
+        const u32 physical=esp32_dram_alias(address+i);
+        if(writing)alias->bytes[physical-alias->base]=(char)bytes[i];
+        else bytes[i]=(u8)alias->bytes[physical-alias->base];
+    }
+    if(writing && ble_enabled_ && address<0x3ffb0040u && u64(address)+length>0x3ffb0000u)
+        ble_tx_.note_write(address,length,elapsed_us());
+    return true;
 }
 
 bool EspMachine::load_segment(const esp::Segment &s, std::string *error)
@@ -575,7 +720,8 @@ bool EspMachine::load_segment(const esp::Segment &s, std::string *error)
          * coherent; the parser's file offset determines its virtual address. */
         if(chip_==esp::CHIP_ESP8266) return true;
         Region mapped(s.address, s.data.size(), false,
-                      chip_ == esp::CHIP_ESP8266 || s.address >= 0x400d0000);
+                      chip_ == esp::CHIP_ESP8266 ||
+                      (chip_ == esp::CHIP_ESP32S3 ? s.address >= 0x42000000u : s.address >= 0x400d0000u));
         mapped.bytes = s.data;
         mapped.flash_mapped = true;
         regions_.push_back(mapped);
@@ -587,7 +733,9 @@ bool EspMachine::load_segment(const esp::Segment &s, std::string *error)
         return false;
     }
     u32 addr = s.address;
-    if (chip_ == esp::CHIP_ESP32 && addr >= 0x3ff80000 && addr < 0x3ff82000)
+    if (chip_ == esp::CHIP_ESP32S3) {
+        esp32s3_translate(addr, (unsigned)s.data.size(), false, addr);
+    } else if (chip_ == esp::CHIP_ESP32 && addr >= 0x3ff80000 && addr < 0x3ff82000)
         addr = 0x400c0000 + (addr - 0x3ff80000);
     if(chip_==esp::CHIP_ESP32 && addr<0x40000000u && (u64)addr+s.data.size()>0x3ffe0000u) {
         for(size_t i=0;i<s.data.size();++i) write(addr+(u32)i,1,(u8)s.data[i]);
@@ -598,7 +746,8 @@ bool EspMachine::load_segment(const esp::Segment &s, std::string *error)
 bool EspMachine::load(const Bytes &flash, const esp::FlashImage &layout,
                       bool bootloader, std::string *error)
 {
-    if (layout.chip != chip_ || (chip_ != esp::CHIP_ESP8266 && chip_ != esp::CHIP_ESP32)) {
+    if (layout.chip != chip_ ||
+        (chip_ != esp::CHIP_ESP8266 && chip_ != esp::CHIP_ESP32 && chip_ != esp::CHIP_ESP32S3)) {
         if (error) *error = "ESP image/chip mismatch";
         return false;
     }
@@ -609,76 +758,114 @@ bool EspMachine::load(const Bytes &flash, const esp::FlashImage &layout,
     }
     initialize_memory();
     registers_.clear();
+    ledc_.reset();
+    for(unsigned i=0;i<2;++i)i2c_[i].reset();
+    for(unsigned i=0;i<2;++i)spi_[i].reset();
+    hspi_.reset();
+    adc_.reset(true);
     wifi_dma_.reset();
+    wifi_tx_.reset();
+    ble_tx_.reset();
+    bluetooth_event_us_=~u64(0);ble_enabled_=false;
     gpio_external_.clear();
     gpio_levels_=0;
-    for (unsigned i=0;i<3;++i) uarts_[i].reset(chip_==esp::CHIP_ESP32);
+    gpio_pwm_pins_=0;gpio_pwm_next_apb_=gpio_pwm_next_us_=~u64(0);
+    usb_tx_.clear();
+    usb_rx_.clear();
+    for (unsigned i=0;i<3;++i) uarts_[i].reset(chip_==esp::CHIP_ESP32,false,chip_==esp::CHIP_ESP32S3);
     diagnostic_.clear(); flash_ = flash;
-    init_esp_nvs_partition(flash_);
     psram_.assign(psram_.size(),'\0');
     active_core_=next_core_=0; app_reset_=true; retired_cpu_instructions_=0;
+    core_controls_dirty_=true;app_clocked_=false;available_cores_=1;
     reset_domain_=RESET_NONE;reset_mask_=reset_reason_=reset_count_=0;rtc_epoch_us_=0;
     putc1_=0;output_stack_.clear();
     rom_calls_=delay_us_=clock_origin_instructions_=clock_skipped_cycles_=0; cpu_mhz_=80; flash_window_=0; random_=1;
     apb_origin_ticks_=apb_origin_delay_us_=0;
     rtc_wake_us_=rtc_calibration_us_=esp8266_timer_check_ticks_=0;
+    rtc_check_apb_ticks_=rtc_check_us_=0;
     cache_enabled_=true; stopped_=XTENSA_OK;
     const esp::Image &image=layout.images[index];
+    loaded_image_=image;has_loaded_image_=true;loaded_bootloader_=bootloader;
     for (size_t i=0; i<image.segments.size(); ++i)
         if (!load_segment(image.segments[i],error)) return false;
-    if(chip_==esp::CHIP_ESP32 && !bootloader) {
+    if((chip_==esp::CHIP_ESP32 || chip_==esp::CHIP_ESP32S3) && !bootloader) {
         /* Direct app entry starts after the bootloader mapped the image.
          * Populate the real tables too: the SDK's mmap allocator reads them
          * to reserve existing pages. A private Region alone is insufficient. */
+        const bool s3=chip_==esp::CHIP_ESP32S3;
         for(size_t i=0;i<image.segments.size();++i) {
             const esp::Segment &s=image.segments[i];
             if(!s.mapped || s.data.empty())continue;
-            const bool drom=s.address>=0x3f400000 && s.address<0x3f800000;
-            const bool irom=s.address>=0x400d0000 && s.address<0x40c00000;
+            const bool drom=s3?(s.address>=0x3c000000u && s.address<0x3e000000u):(s.address>=0x3f400000u && s.address<0x3f800000u);
+            const bool irom=s3?(s.address>=0x42000000u && s.address<0x44000000u):(s.address>=0x400d0000u && s.address<0x40c00000u);
             const u64 end=u64(s.address)+s.data.size();
-            if((!drom && !irom) || end>(drom?0x3f800000ull:0x40c00000ull) ||
+            const u64 limit=s3?(drom?0x3e000000ull:0x44000000ull):(drom?0x3f800000ull:0x40c00000ull);
+            if((!drom && !irom) || end>limit ||
                 (s.address&0xffff)!=(s.file_offset&0xffff) ||
                 s.file_offset>flash_.size() || s.data.size()>flash_.size()-s.file_offset ||
-                s.file_offset+s.data.size()>0x1000000u ||
+                s.file_offset+s.data.size()>(s3?0x40000000ull:0x1000000ull) ||
                 flash_.compare(s.file_offset,s.data.size(),s.data)!=0) {
-                if(error)*error="ESP32 mapped segment has invalid physical flash placement";
+                if(error)*error=strf("%s mapped segment has invalid physical flash placement",esp::chip_name(chip_));
                 return false;
             }
             const u32 first=s.address&~0xffffu;
             for(u64 address=first;address<end;address+=0x10000) {
-                const unsigned entry=drom?unsigned((address-0x3f400000)>>16):
-                    64+unsigned((address-0x40000000)>>16);
                 const u32 physical=u32((s.file_offset>>16)+((address-first)>>16));
-                for(unsigned core=0;core<2;++core) {
-                    const u32 cell=0x3ff10000+core*0x2000+entry*4;
+                if(s3) {
+                    const unsigned entry=unsigned((address&0x01ffffffu)>>16);
+                    const u32 cell=0x600c5000u+entry*4u;
                     std::map<u32,u32>::const_iterator prior=registers_.find(cell);
                     if(prior!=registers_.end() && prior->second!=physical) {
-                        if(error)*error="ESP32 mapped segments require conflicting MMU pages";
+                        if(error)*error="ESP32-S3 mapped segments require conflicting MMU pages";
                         return false;
                     }
                     registers_[cell]=physical;
+                } else {
+                    const unsigned entry=drom?unsigned((address-0x3f400000)>>16):
+                        64+unsigned((address-0x40000000)>>16);
+                    for(unsigned core=0;core<2;++core) {
+                        const u32 cell=0x3ff10000+core*0x2000+entry*4;
+                        std::map<u32,u32>::const_iterator prior=registers_.find(cell);
+                        if(prior!=registers_.end() && prior->second!=physical) {
+                            if(error)*error="ESP32 mapped segments require conflicting MMU pages";
+                            return false;
+                        }
+                        registers_[cell]=physical;
+                    }
                 }
             }
-            registers_[0x3ff00058]=0x28;
+            if(s3) {
+                registers_[0x600c4000u]=1u;
+                registers_[0x600c4060u]=1u;
+            } else registers_[0x3ff00058]=0x28;
         }
     }
     cpu_.reset(image.entry_point);
     cpu1_.reset(0x40000400);
     interrupts_.attach_cpu(1,0);
     interrupts_.reset();
+    s3_interrupts_.attach_cpu(0,&cpu_);
+    s3_interrupts_.attach_cpu(1,0);
+    s3_interrupts_.reset();
     frc_timers_.reset();
-    cpu_.set_reg(1, chip_ == esp::CHIP_ESP32
+    cpu_.set_reg(1, chip_ == esp::CHIP_ESP32S3
+        ? ((!bootloader && index > 0) ? 0x3fceb500u : 0x3fceb710u)
+        : chip_ == esp::CHIP_ESP32
         ? ((!bootloader && index > 0) ? 0x3ffe3d00u : 0x3ffe3f20u) : 0x3ffffff0u);
-    if (chip_ == esp::CHIP_ESP32) {
+    if (chip_ == esp::CHIP_ESP32 || chip_ == esp::CHIP_ESP32S3) {
         /* Flash entry is a windowed C call from the ROM/bootloader. Keep a
          * caller window live so ENTRY and the real overflow vectors create
          * the normal stack back-links. Starting ENTRY with CALLINC=0 loses
          * that caller and its first spill reads an uninitialized sp-12. */
         cpu_.set_special(XT_SR_PS, 0x00060020u); /* WOE | CALLINC=2 | UM */
-        cpu_.set_reg(8, 0x80000740u); /* ROM _start continuation, call8 encoding */
+        cpu_.set_reg(8, chip_ == esp::CHIP_ESP32S3 ? 0x80000500u : 0x80000740u);
         write(cpu_.reg(1) - 12, 4, cpu_.reg(1) + 64);
-        write(0x3ffe01e0, 4, cpu_mhz_);
-        write(0x3ffe01e4, 4, cpu_mhz_);
+        if (chip_ == esp::CHIP_ESP32S3) {
+            write(0x3fcef758u, 4, cpu_mhz_);
+        } else {
+            write(0x3ffe01e0, 4, cpu_mhz_);
+            write(0x3ffe01e4, 4, cpu_mhz_);
+        }
     } else {
         /* LX106 ROM _start at 0x40000431 sets PS=0x20 before main and
          * flash entry. Preserve UM so the first IRQ uses the user vector. */
@@ -695,8 +882,10 @@ void EspMachine::initialize_flash_descriptor()
 {
     /* ROM probes the NOR capacity before transferring control. Restore this
      * handover state after loading ROM-library RAM initializers as well. */
-    u32 descriptor=chip_==esp::CHIP_ESP32 ? 0x3ffae270u : 0x3fffc718u;
+    u32 descriptor=chip_==esp::CHIP_ESP32S3 ? 0x3fcef6a4u :
+                   (chip_==esp::CHIP_ESP32 ? 0x3ffae270u : 0x3fffc718u);
     if(chip_==esp::CHIP_ESP8266)write(0x3fffc714,4,descriptor);
+    if(chip_==esp::CHIP_ESP32S3)write(0x3fceffe4u,4,descriptor);
     unsigned capacity=0;for(size_t bytes=flash_.size();bytes>1;bytes>>=1) ++capacity;
     write(descriptor,4,(capacity<<16)|0x40efu); /* Winbond identity with actual NOR capacity */
     write(descriptor+4,4,(u32)flash_.size());
@@ -716,9 +905,11 @@ bool EspMachine::uart_address(u32 address, unsigned &index, u32 &offset) const
         address=address-0x60000000u+0x3ff40000u;
     static const u32 bases8266[]={0x60000000u,0x60000f00u};
     static const u32 bases32[]={0x3ff40000u,0x3ff50000u,0x3ff6e000u};
-    const u32 *bases=chip_==esp::CHIP_ESP32 ? bases32 : bases8266;
-    unsigned count=chip_==esp::CHIP_ESP32 ? 3 : 2;
-    for (unsigned i=0;i<count;++i) if (address>=bases[i] && address<bases[i]+0x80) {
+    static const u32 bases_s3[]={0x60000000u,0x60010000u,0x6002e000u};
+    const u32 *bases=chip_==esp::CHIP_ESP32S3 ? bases_s3 : (chip_==esp::CHIP_ESP32 ? bases32 : bases8266);
+    const unsigned count=(chip_==esp::CHIP_ESP32 || chip_==esp::CHIP_ESP32S3) ? 3u : 2u;
+    const u32 span=chip_==esp::CHIP_ESP32S3 ? 0x84u : 0x80u;
+    for (unsigned i=0;i<count;++i) if (address>=bases[i] && address<bases[i]+span) {
         index=i;offset=address-bases[i];return true;
     }
     return false;
@@ -728,6 +919,8 @@ bool EspMachine::mmio_read(u32 address,u32 &value)
 {
     if(chip_==esp::CHIP_ESP32 && address>=0x60000000u && address<0x60040000u)
         address=address-0x60000000u+0x3ff40000u;
+    if(chip_==esp::CHIP_ESP32S3 && s3_interrupts_.handles(address))
+        return s3_interrupts_.read(address,esp32_apb_ticks(),esp32s3_systimer_ticks(),xtal_mhz_,apb_frequency(),value);
     if(chip_==esp::CHIP_ESP32 && interrupts_.handles(address))
         return interrupts_.read(address,esp32_apb_ticks(),value);
     if(chip_==esp::CHIP_ESP8266 && (address==0x6000036c || address==0x60000370))
@@ -741,9 +934,10 @@ bool EspMachine::mmio_read(u32 address,u32 &value)
         update_uart_interrupts();
         return ok;
     }
-    u32 gpio=chip_==esp::CHIP_ESP32?0x3ff44000u:0x60000300u;
-    u32 span=chip_==esp::CHIP_ESP32?0x700u:0xb0u;
+    u32 gpio=chip_==esp::CHIP_ESP32S3?0x60004000u:(chip_==esp::CHIP_ESP32?0x3ff44000u:0x60000300u);
+    u32 span=(chip_==esp::CHIP_ESP32 || chip_==esp::CHIP_ESP32S3)?0x700u:0xb0u;
     if(address>=gpio && address<gpio+span)return gpio_mmio_read(address,value);
+    if(chip_==esp::CHIP_ESP32S3)return esp32s3_mmio_read(address,value);
     return chip_==esp::CHIP_ESP32 ? esp32_mmio_read(address,value) : esp8266_mmio_read(address,value);
 }
 
@@ -751,6 +945,11 @@ bool EspMachine::mmio_write(u32 address,u32 value)
 {
     if(chip_==esp::CHIP_ESP32 && address>=0x60000000u && address<0x60040000u)
         address=address-0x60000000u+0x3ff40000u;
+    if(chip_==esp::CHIP_ESP32 &&
+       (address==0x3ff0002c || address==0x3ff00030 || address==0x3ff00034 ||
+        address==0x3ff48000 || address==0x3ff480ac))core_controls_dirty_=true;
+    if(chip_==esp::CHIP_ESP32S3 && s3_interrupts_.handles(address))
+        return s3_interrupts_.write(address,esp32_apb_ticks(),esp32s3_systimer_ticks(),xtal_mhz_,apb_frequency(),value);
     if(chip_==esp::CHIP_ESP32 && interrupts_.handles(address))
         return interrupts_.write(address,esp32_apb_ticks(),value);
     if(chip_==esp::CHIP_ESP8266 && (address==0x6000036c || address==0x60000370))
@@ -764,10 +963,56 @@ bool EspMachine::mmio_write(u32 address,u32 value)
         update_uart_interrupts();
         return ok;
     }
-    u32 gpio=chip_==esp::CHIP_ESP32?0x3ff44000u:0x60000300u;
-    u32 span=chip_==esp::CHIP_ESP32?0x700u:0xb0u;
+    u32 gpio=chip_==esp::CHIP_ESP32S3?0x60004000u:(chip_==esp::CHIP_ESP32?0x3ff44000u:0x60000300u);
+    u32 span=(chip_==esp::CHIP_ESP32 || chip_==esp::CHIP_ESP32S3)?0x700u:0xb0u;
     if(address>=gpio && address<gpio+span)return gpio_mmio_write(address,value);
+    if(chip_==esp::CHIP_ESP32S3)return esp32s3_mmio_write(address,value);
     return chip_==esp::CHIP_ESP32 ? esp32_mmio_write(address,value) : esp8266_mmio_write(address,value);
+}
+
+bool EspMachine::fetch_instruction(u32 address,u32 &opcode,unsigned &length,u32 &failed)
+{
+    const u8 *bytes=0;
+    if(chip_==esp::CHIP_ESP8266) {
+        if(address>=0x40100000u && address<=0x4010fffdu)
+            bytes=(const u8 *)regions_[1].bytes.data()+address-0x40100000u;
+        else if(address>=0x40200000u && address<=0x402ffffdu && cache_enabled_) {
+            const u64 offset=u64(address-0x40200000u)+flash_window_;
+            if(offset+3<=flash_.size())bytes=(const u8 *)flash_.data()+(size_t)offset;
+        }
+    } else if(chip_==esp::CHIP_ESP32S3) {
+        bytes=esp32s3_mmu_fetch(address);
+        if(!bytes && ((address>=0x40000000u && address<=0x4005fffdu) ||
+                      (address>=0x40370000u && address<=0x403dfffdu) ||
+                      (address>=0x50000000u && address<=0x50001ffdu) ||
+                      (address>=0x600fe000u && address<=0x600ffffdu))) {
+            Region *r=region(address,3);
+            if(r && r->executable && !r->flash_mapped)
+                bytes=(const u8 *)r->bytes.data()+address-r->base;
+        }
+    } else {
+        bytes=esp32_mmu_fetch(address);
+        // Faults and page boundaries retain the byte-wise bus path.
+        // RAM/ROM have no fetch side effects; decode directly without caching
+        // host pointers, so ROM reloads and self-modifying code stay coherent.
+        if(!bytes && address>=0x40000000u && address<0x400d0000u) {
+            u32 physical=address;
+            bool allowed=true;
+            if(boot_remap_range(address,3) &&
+               (register_value(0x3ff00000u+active_core_*4)&1)) {
+                if(address<=0x40007ffdu)physical=0x400b0000u+(address-0x40000000u);
+                else allowed=false;
+            }
+            Region *r=allowed?region(physical,3):0;
+            if(r && r->executable && !r->flash_mapped)
+                bytes=(const u8 *)r->bytes.data()+physical-r->base;
+        }
+    }
+    if(!bytes)return XtensaBus::fetch_instruction(address,opcode,length,failed);
+    length=(bytes[0]&15)>=8?2:3;
+    opcode=(u32)bytes[0]|((u32)bytes[1]<<8);
+    if(length==3)opcode|=(u32)bytes[2]<<16;
+    return true;
 }
 
 bool EspMachine::read(u32 address,unsigned size,u32 &value,bool instruction)
@@ -799,7 +1044,11 @@ bool EspMachine::read(u32 address,unsigned size,u32 &value,bool instruction)
         return esp8266_wdev::read_key(registers_,address,size,value);
     value=0;
     if (!(size==1 || size==2 || size==3 || size==4)) return fault("invalid read size",address);
-    if(chip_==esp::CHIP_ESP32) {
+    if(chip_==esp::CHIP_ESP32S3) {
+        bool handled=false;
+        const bool ok=esp32s3_mmu_read(address,size,value,instruction,handled);
+        if(handled)return ok;
+    } else if(chip_==esp::CHIP_ESP32) {
         bool handled=false;
         bool ram_ok=esp32_psram_read(address,size,value,instruction,handled);
         if(handled)return ram_ok;
@@ -807,6 +1056,10 @@ bool EspMachine::read(u32 address,unsigned size,u32 &value,bool instruction)
         if(handled)return ok;
     }
     u32 physical=address;
+    if(chip_==esp::CHIP_ESP32S3) {
+        if(!esp32s3_translate(address,size,instruction,physical))
+            return fault(instruction?"unmapped instruction fetch":"unsupported memory read",address);
+    }
     const bool boot_remap=chip_==esp::CHIP_ESP32 && boot_remap_range(address,size) &&
         (register_value(0x3ff00000+active_core_*4)&1);
     if(boot_remap && address<0x400b8000 && (u64)address+size>0x400b0000)
@@ -824,7 +1077,7 @@ bool EspMachine::read(u32 address,unsigned size,u32 &value,bool instruction)
     }
     if (chip_==esp::CHIP_ESP32 && address>=0x3ff80000 && address<0x3ff82000)
         physical=0x400c0000+(address-0x3ff80000);
-    Region *r=region(physical,size);
+    Region *r=chip_==esp::CHIP_ESP32S3 ? region(address,size) : region(physical,size);
     if (r && (!instruction || r->executable)) {
         if(chip_==esp::CHIP_ESP8266 && r->flash_mapped && !cache_enabled_) return fault("flash cache disabled",address);
         if(chip_==esp::CHIP_ESP32 && physical<0x40000000u && (u64)physical+size>0x3ffe0000u) {
@@ -869,7 +1122,8 @@ bool EspMachine::read(u32 address,unsigned size,u32 &value,bool instruction)
     }
     unsigned uart_index;u32 uart_offset;
     const bool uart_byte=size==1 &&
-        uart_address(address,uart_index,uart_offset) && uart_offset==0;
+        ((uart_address(address,uart_index,uart_offset) && uart_offset==0) ||
+         (chip_==esp::CHIP_ESP32S3 && address==0x60038000u));
     if (!instruction && ((size==4 && !(address&3)) || uart_byte)) {
         diagnostic_.clear();
         if(mmio_read(address,value))return true;
@@ -897,12 +1151,18 @@ bool EspMachine::write(u32 address,unsigned size,u32 value)
     if(chip_==esp::CHIP_ESP8266 && esp8266_wdev::key_memory(address,size))
         return esp8266_wdev::write_key(registers_,address,size,value);
     if (!(size==1 || size==2 || size==4)) return fault("invalid write size",address);
-    if(chip_==esp::CHIP_ESP32) {
+    if(chip_==esp::CHIP_ESP32S3) {
+        bool handled=false;
+        const bool ok=esp32s3_mmu_write(address,size,value,handled);
+        if(handled)return ok;
+    } else if(chip_==esp::CHIP_ESP32) {
         bool handled=false;
         const bool ok=esp32_psram_write(address,size,value,handled);
         if(handled)return ok;
     }
     u32 physical=address;
+    if(chip_==esp::CHIP_ESP32S3 && !esp32s3_translate(address,size,false,physical))
+        return fault("unsupported memory write",address);
     const bool boot_remap=chip_==esp::CHIP_ESP32 && boot_remap_range(address,size) &&
         (register_value(0x3ff00000+active_core_*4)&1);
     if(boot_remap && address<0x400b8000 && (u64)address+size>0x400b0000)
@@ -913,7 +1173,7 @@ bool EspMachine::write(u32 address,unsigned size,u32 value)
     }
     if (chip_==esp::CHIP_ESP32 && address>=0x3ff80000 && address<0x3ff82000)
         physical=0x400c0000+(address-0x3ff80000);
-    Region *r=region(physical,size);
+    Region *r=chip_==esp::CHIP_ESP32S3 ? region(address,size) : region(physical,size);
     if (r && r->writable) {
         if(chip_==esp::CHIP_ESP32 && physical<0x40000000u && (u64)physical+size>0x3ffe0000u) {
             Region *alias=region(0x400a0000u,0x20000u);
@@ -925,6 +1185,8 @@ bool EspMachine::write(u32 address,unsigned size,u32 value)
             return true;
         }
         for (unsigned i=0;i<size;++i) r->bytes[physical-r->base+i]=(char)(value>>(8*i));
+        if(ble_enabled_ && physical<0x3ffb0040u && u64(physical)+size>0x3ffb0000u)
+            ble_tx_.note_write(physical,size,elapsed_us());
         return true;
     }
     /* ESP32 firmware also accesses the UART FIFO with L8UI/S8I. One
@@ -932,7 +1194,8 @@ bool EspMachine::write(u32 address,unsigned size,u32 value)
      * retain their word-access requirement. */
     unsigned uart_index;u32 uart_offset;
     const bool uart_byte=size==1 &&
-        uart_address(address,uart_index,uart_offset) && uart_offset==0;
+        ((uart_address(address,uart_index,uart_offset) && uart_offset==0) ||
+         (chip_==esp::CHIP_ESP32S3 && address==0x60038000u));
     if ((size==4 && !(address&3)) || uart_byte) {
         diagnostic_.clear();
         if(mmio_write(address,value))return true;
@@ -946,32 +1209,60 @@ bool EspMachine::write(u32 address,unsigned size,u32 value)
 const std::string &EspMachine::uart(unsigned index) const
 {
     static const std::string empty;
-    return index<(chip_==esp::CHIP_ESP32?3u:2u) ? uarts_[index].output() : empty;
+    if(index==0)
+        return usb_tx_.size()>uarts_[0].output().size()?usb_tx_:uarts_[0].output();
+    return index<((chip_==esp::CHIP_ESP32 || chip_==esp::CHIP_ESP32S3)?3u:2u) ? uarts_[index].output() : empty;
+}
+
+void EspMachine::receive_usb_serial(const Bytes &data)
+{
+    if(chip_!=esp::CHIP_ESP32S3 || data.empty())return;
+    for(size_t i=0;i<data.size();++i) {
+        if(usb_rx_.size()<256)usb_rx_.push_back((u8)data[i]);
+    }
+    if(!usb_rx_.empty()) {
+        const u32 raw=(registers_.count(0x60038008u)?registers_[0x60038008u]:8u)|4u;
+        registers_[0x60038008u]=raw;
+        s3_interrupts_.set_source(96u,(raw&register_value(0x60038010u))!=0);
+    }
 }
 
 void EspMachine::receive_uart(unsigned index,const Bytes &data)
 {
-    if(index>=(chip_==esp::CHIP_ESP32?3u:2u))return;
+    if(index>=((chip_==esp::CHIP_ESP32 || chip_==esp::CHIP_ESP32S3)?3u:2u))return;
     uarts_[index].receive(data,esp32_apb_ticks(),apb_frequency());
     update_uart_interrupts();
+    if(chip_==esp::CHIP_ESP32S3 && index==0 && (register_value(0x60038010u)&4u))
+        receive_usb_serial(data);
 }
 
 void EspMachine::uart_transmit(unsigned index,u8 byte)
 {
-    if(index>=(chip_==esp::CHIP_ESP32?3u:2u))return;
+    if(index>=((chip_==esp::CHIP_ESP32 || chip_==esp::CHIP_ESP32S3)?3u:2u))return;
     uarts_[index].transmit(byte,esp32_apb_ticks(),apb_frequency());
     update_uart_interrupts();
+}
+
+void EspMachine::advance_uart_interrupts()
+{
+    // Bus operations already publish FIFO and mask changes. Only a pending
+    // receive timeout can change a UART interrupt as CPU time advances.
+    if(uarts_[0].has_pending_timeout() || uarts_[1].has_pending_timeout() ||
+       ((chip_==esp::CHIP_ESP32 || chip_==esp::CHIP_ESP32S3) && uarts_[2].has_pending_timeout()))
+        update_uart_interrupts();
 }
 
 void EspMachine::update_uart_interrupts()
 {
     const u64 ticks=esp32_apb_ticks();
-    const unsigned count=chip_==esp::CHIP_ESP32?3:2;
+    const unsigned apb_mhz=apb_frequency();
+    const unsigned count=(chip_==esp::CHIP_ESP32 || chip_==esp::CHIP_ESP32S3)?3:2;
     bool shared=false;
     for(unsigned i=0;i<count;++i) {
-        uarts_[i].advance(ticks,apb_frequency());
+        uarts_[i].advance(ticks,apb_mhz);
         const bool active=uarts_[i].interrupt();
-        if(chip_==esp::CHIP_ESP32)interrupts_.set_source(34+i,active);
+        if(chip_==esp::CHIP_ESP32S3)s3_interrupts_.set_source(27+i,active);
+        else if(chip_==esp::CHIP_ESP32)interrupts_.set_source(34+i,active);
         else shared=shared||active;
     }
     if(chip_==esp::CHIP_ESP8266)active_cpu().set_irq(5,shared);
@@ -980,10 +1271,12 @@ void EspMachine::update_uart_interrupts()
 bool EspMachine::cycles_to_uart_interrupt(u64 &cycles) const
 {
     const u64 ticks=esp32_apb_ticks();
-    const unsigned count=chip_==esp::CHIP_ESP32?3:2;
+    const unsigned count=(chip_==esp::CHIP_ESP32 || chip_==esp::CHIP_ESP32S3)?3:2;
     bool found=false;u64 minimum=0;
     for(unsigned i=0;i<count;++i) {
-        if(chip_==esp::CHIP_ESP32) {
+        if(chip_==esp::CHIP_ESP32S3) {
+            if(!s3_interrupts_.source_can_wake(27+i))continue;
+        } else if(chip_==esp::CHIP_ESP32) {
             if(!interrupts_.source_can_wake(34+i))continue;
         } else if(!(active_cpu().special(XT_SR_INTENABLE)&32) || (active_cpu().special(XT_SR_PS)&31))continue;
         u64 delta;
@@ -1009,6 +1302,7 @@ void EspMachine::set_cpu_frequency(u32 mhz)
     if(!mhz || mhz==cpu_mhz_)return;
     const u64 apb_ticks=esp32_apb_ticks();
     update_esp32_interrupts();
+    update_esp32s3_interrupts();
     update_uart_interrupts();
     delay_us_=elapsed_us();
     clock_origin_instructions_=cpu_instructions();
@@ -1214,11 +1508,25 @@ bool EspMachine::rom_service(u32 address,XtensaResult &result)
         }
         ++rom_calls_;result=XTENSA_OK;return true;
     }
-    const RomEntry *table=chip_==esp::CHIP_ESP32?esp32_rom:esp8266_rom;
-    size_t count=chip_==esp::CHIP_ESP32?sizeof(esp32_rom)/sizeof(esp32_rom[0]):sizeof(esp8266_rom)/sizeof(esp8266_rom[0]);
-    const RomEntry *entry=0;
-    for (size_t i=0;i<count;++i) if (table[i].address==address) { entry=&table[i];break; }
+    const RomEntry *entry=(chip_==esp::CHIP_ESP32S3?esp32s3_rom_lookup:
+        (chip_==esp::CHIP_ESP32?esp32_rom_lookup:esp8266_rom_lookup)).find(address);
     if (!entry) return false;
+    if(rom_hle_) {
+        Region *code=region(address,1);
+        if(code && code->executable && !code->writable && !code->flash_mapped) {
+            // Native library state and callbacks must remain native. Only
+            // validated leaf services may bypass supplied mask-ROM code.
+            // In particular, initialization stubs and the no-ROM strdup
+            // trampoline cannot safely share the real ROM's private state.
+            switch(entry->operation) {
+            case ROM_COPY:case ROM_SET:case ROM_ZERO:case ROM_COMPARE:
+            case ROM_LENGTH:case ROM_STRNLEN:case ROM_STRCMP:case ROM_STRNCMP:
+            case ROM_STRCPY:case ROM_STRNCPY:case ROM_MEMCHR:case ROM_STRCHR:
+            case ROM_STRRCHR:case ROM_DELAY:case ROM_GPIO:case ROM_8266_CRYPTO:break;
+            default:return false;
+            }
+        }
+    }
     u32 a=active_cpu().rom_argument(0),b=active_cpu().rom_argument(1),c=active_cpu().rom_argument(2),ret=0;
     bool ok=true,redirected=false;u32 x,y;std::string text;
     switch (entry->operation) {
@@ -1315,10 +1623,15 @@ bool EspMachine::rom_service(u32 address,XtensaResult &result)
         break;
     case ROM_DELAY: delay_us_+=a;advance_clocked_cores((u64)a*cpu_mhz_);break;
     case ROM_CPU_FREQ: ret=cpu_mhz_;break;
-    case ROM_SET_FREQ: set_cpu_frequency(a);break;
+    case ROM_SET_FREQ:
+        set_cpu_frequency(a);
+        if(chip_==esp::CHIP_ESP32S3)write(0x3fcef758u,4,cpu_mhz_);
+        break;
     case ROM_CACHE_ON:
         if(chip_==esp::CHIP_ESP8266) {
             cache_enabled_=true;flash_window_=(b&3)*0x100000u+(a&1)*0x80000u;
+        } else if(chip_==esp::CHIP_ESP32S3) {
+            ok=mmio_write(0x600c4000u,1u) && mmio_write(0x600c4060u,1u);
         } else if(a>1)ok=fault("invalid ESP32 cache core",a);
         else {
             u32 control=0x3ff00040+a*0x18;
@@ -1327,7 +1640,9 @@ bool EspMachine::rom_service(u32 address,XtensaResult &result)
         break;
     case ROM_CACHE_OFF:
         if(chip_==esp::CHIP_ESP8266)cache_enabled_=false;
-        else if(a>1)ok=fault("invalid ESP32 cache core",a);
+        else if(chip_==esp::CHIP_ESP32S3) {
+            ok=mmio_write(0x600c4000u,0u) && mmio_write(0x600c4060u,0u);
+        } else if(a>1)ok=fault("invalid ESP32 cache core",a);
         else {
             u32 control=0x3ff00040+a*0x18;
             ok=mmio_read(control,x) && mmio_write(control,x&~8u);
@@ -1339,7 +1654,10 @@ bool EspMachine::rom_service(u32 address,XtensaResult &result)
     case ROM_RAND:random_=random_*1103515245u+12345u;ret=(random_>>1)&0x7fffffffu;break;
     case ROM_RESET_REASON:
         if(chip_==esp::CHIP_ESP8266) ret=0;
-        else {
+        else if(chip_==esp::CHIP_ESP32S3) {
+            x=registers_.count(0x60008038u)?registers_[0x60008038u]:0x3041u;
+            ret=a<2?(x>>(a*6))&63u:0;
+        } else {
             x=registers_.count(0x3ff48034)?registers_[0x3ff48034]:0x41;
             ret=a<2?(x>>(a*6))&63:0;
         }
@@ -1363,6 +1681,7 @@ bool EspMachine::rom_service(u32 address,XtensaResult &result)
     }
     case ROM_UDIV:if(!b)ok=fault("ROM divide by zero",address);else ret=a/b;break;
     case ROM_UMOD:if(!b)ok=fault("ROM divide by zero",address);else ret=a%b;break;
+    case ROM_ABS:ret=(a&0x80000000u)?0u-a:a;break;
     case ROM_SDIV:if(!b)ok=fault("ROM divide by zero",address);else ret=(a==0x80000000u && b==0xffffffffu)?a:(u32)((s32)a/(s32)b);break;
     case ROM_SMOD:if(!b)ok=fault("ROM divide by zero",address);else ret=(a==0x80000000u && b==0xffffffffu)?0:(u32)((s32)a%(s32)b);break;
     case ROM_CLZSI2: {
@@ -1496,14 +1815,15 @@ bool EspMachine::rom_service(u32 address,XtensaResult &result)
         u32 c_arg=active_cpu().rom_argument(2), d_arg=active_cpu().rom_argument(3);
         u64 b1=(u64)a | ((u64)b<<32), b2=(u64)c_arg | ((u64)d_arg<<32);
         double d1, d2; memcpy(&d1,&b1,8); memcpy(&d2,&b2,8);
-        double d=d2!=0.0?(d1/d2):0.0; u64 bits; memcpy(&bits,&d,8);
+        double d=d1/d2; u64 bits; memcpy(&bits,&d,8);
         active_cpu().set_reg(active_cpu().pending_call_increment()*4+3, (u32)(bits>>32));
         ret=(u32)bits; break;
     }
     case ROM_MUL_DI: {
         u32 c_arg=active_cpu().rom_argument(2), d_arg=active_cpu().rom_argument(3);
-        s64 op1=(s64)((u64)a | ((u64)b<<32)), op2=(s64)((u64)c_arg | ((u64)d_arg<<32));
-        s64 res=op1*op2; u64 bits=(u64)res;
+        // The ABI returns the low 64 bits, including signed overflow.
+        u64 op1=(u64)a | ((u64)b<<32), op2=(u64)c_arg | ((u64)d_arg<<32);
+        u64 bits=op1*op2;
         active_cpu().set_reg(active_cpu().pending_call_increment()*4+3, (u32)(bits>>32));
         ret=(u32)bits; break;
     }
@@ -1511,7 +1831,8 @@ bool EspMachine::rom_service(u32 address,XtensaResult &result)
         u32 c_arg=active_cpu().rom_argument(2), d_arg=active_cpu().rom_argument(3);
         s64 op1=(s64)((u64)a | ((u64)b<<32)), op2=(s64)((u64)c_arg | ((u64)d_arg<<32));
         if(!op2) { ok=fault("ROM divide by zero",address); break; }
-        s64 res=op1/op2; u64 bits=(u64)res;
+        // Two's-complement overflow must not trap or invoke host C++ UB.
+        u64 bits=op1==(s64)(u64(1)<<63) && op2==-1 ? u64(1)<<63 : (u64)(op1/op2);
         active_cpu().set_reg(active_cpu().pending_call_increment()*4+3, (u32)(bits>>32));
         ret=(u32)bits; break;
     }
@@ -1584,6 +1905,8 @@ bool EspMachine::rom_service(u32 address,XtensaResult &result)
         }
         ret=desc; break;
     }
+    case ROM_GPIO:
+        ok=esp_rom_gpio::execute(*this,address,ret);break;
     case ROM_SPI_IDLE:
     case ROM_SPI_NOOP:
         ret=0; break;
@@ -1603,43 +1926,25 @@ bool EspMachine::rom_service(u32 address,XtensaResult &result)
         break;
     }
     case ROM_SET_APPCPU_BOOT_ADDR:
-        registers_[0x3ff00038] = a;
+        if(chip_==esp::CHIP_ESP32S3) {
+            registers_[0x600c0004u] = a;
+            core_controls_dirty_ = true;
+        } else registers_[0x3ff00038] = a;
         ret = 0; break;
     case ROM_INTR_MATRIX_SET: {
-        u32 reg = (a ? 0x3ff00218u : 0x3ff00104u) + b * 4;
+        u32 reg = chip_==esp::CHIP_ESP32S3
+            ? ((a ? 0x600c2800u : 0x600c2000u) + b * 4u)
+            : ((a ? 0x3ff00218u : 0x3ff00104u) + b * 4u);
         write(reg, 4, c);
         ret = 0; break;
     }
     case ROM_QSORT: {
-        u32 base = a, nmemb = b, elem_size = c;
-        if (elem_size >= 4 && nmemb <= 256) {
-            std::vector<std::vector<u8> > items;
-            for (u32 i = 0; i < nmemb; ++i) {
-                std::vector<u8> item(elem_size);
-                for (u32 j = 0; j < elem_size; ++j) {
-                    u32 byte = 0; read(base + i * elem_size + j, 1, byte, false);
-                    item[j] = (u8)byte;
-                }
-                items.push_back(item);
-            }
-            // Sort by first 32-bit word (little-endian u32)
-            for (size_t i = 0; i < items.size(); ++i) {
-                for (size_t j = i + 1; j < items.size(); ++j) {
-                    u32 key_i = items[i][0] | (items[i][1] << 8) | (items[i][2] << 16) | (items[i][3] << 24);
-                    u32 key_j = items[j][0] | (items[j][1] << 8) | (items[j][2] << 16) | (items[j][3] << 24);
-                    if (key_i > key_j) {
-                        std::swap(items[i], items[j]);
-                    }
-                }
-            }
-            // Write back sorted items
-            for (u32 i = 0; i < nmemb; ++i) {
-                for (u32 j = 0; j < elem_size; ++j) {
-                    write(base + i * elem_size + j, 1, items[i][j]);
-                }
-            }
-        }
-        ret = 0; break;
+        u32 compar = active_cpu().rom_argument(3);
+        if (b < 2 || c == 0) { ret = 0; break; }
+        if (!compar) { ok = fault("ESP32 qsort comparator is null", address); break; }
+        active_cpu().set_pc(0x40000280u);
+        redirected = true;
+        break;
     }
     case ROM_DIV_T: {
         s32 numer = (s32)a, denom = (s32)b;
@@ -1691,7 +1996,154 @@ bool EspMachine::rom_service(u32 address,XtensaResult &result)
         }
         ret=0; break;
     }
+    case ROM_8266_LINEAR_DB: {
+        /* Native fixed-point conversion uses a writable 16-byte LUT and
+         * Xtensa's modulo32 shift counts, including signed right shifts. */
+        u32 scaled=a;
+        if(b<3)scaled<<=3-b;
+        else {
+            const unsigned shift=(b-3)&31;
+            if(shift)scaled=(scaled>>shift)|((scaled&0x80000000u)?(~0u<<(32-shift)):0);
+        }
+        unsigned leading=32;
+        if(scaled) {leading=0;for(u32 bits=scaled;!(bits&0x80000000u);bits<<=1)++leading;}
+        const int exponent=28-int(leading);
+        const unsigned index=(exponent>0?scaled>>(exponent-1):scaled)&15;
+        ok=read(esp8266_rom_phy::DB_TABLE+index,1,ret,false);
+        if(exponent>0)ret+=unsigned(exponent)*48;
+        ret=u32(s32(s16(ret)));
+        break;
+    }
+    case ROM_8266_EXCEPTION_HANDLER: {
+        /* LX106 _xtos_set_exception_handler has two public writable tables.
+         * Null selects the ROM default, which is also returned as null. */
+        if(a>=64) { ret=0;break; }
+        const u32 handler=b?b:0x4000dbf8u;
+        ok=read(0x3fffc100u+4*a,4,ret,false) &&
+            write(0x3fffc100u+4*a,4,handler) &&
+            write(0x3fffc000u+4*a,4,handler==0x4000dbf8u?0x4000dc44u:0x40000598u);
+        if(ret==0x4000dbf8u)ret=0;
+        break;
+    }
+    case ROM_8266_I2C_READ_MASK: case ROM_8266_I2C_WRITE_MASK:
+    case ROM_8266_PBUS_TX_OFF: case ROM_8266_PBUS_WORKMODE: case ROM_8266_ANALOG_SEQUENCE:
+    case ROM_8266_SAR_INIT: case ROM_8266_PBUS_MODE: case ROM_8266_EN_PWDET: case ROM_8266_TONE: case ROM_8266_POWER_DB: case ROM_8266_CALIBRATION: {
+        Region *bridge=region(esp8266_rom_phy::BRIDGE_BASE,1);
+        if(!bridge || bridge->base!=esp8266_rom_phy::BRIDGE_BASE ||
+           bridge->bytes!=esp8266_rom_phy::bridge_code()) {
+            ok=fault("PHY callback bridge requires supplied ROM wrapper",address);break;
+        }
+        active_cpu().set_pc(entry->operation==ROM_8266_CALIBRATION?
+            (address==0x40007bf0?esp8266_rom_phy::PBUS_DCO_SA2:
+             address==0x4000615c?esp8266_rom_phy::DC_IQ_EST:
+             address==0x40006400?esp8266_rom_phy::IQ_EST_DISABLE:
+             address==0x400067c8?esp8266_rom_phy::SET_LOOPBACK_GAIN:
+             address==0x4000678c?esp8266_rom_phy::SET_ANA_INF_TX_SCALE:
+             address==0x40008264?esp8266_rom_phy::RFCAL_RXIQ_SET_REG:
+             address==0x400065a4?esp8266_rom_phy::MHZ2IEEE:
+             address==0x40006430?esp8266_rom_phy::IQ_EST_ENABLE:esp8266_rom_phy::RFCAL_TXIQ_SET_REG):
+            entry->operation==ROM_8266_POWER_DB?
+            (address==0x40006a1c?esp8266_rom_phy::TXTONE_LINEAR_PWR:
+             address==0x400063b0?esp8266_rom_phy::GET_POWER_DB:esp8266_rom_phy::GET_FM_SAR_DOUT):
+            entry->operation==ROM_8266_TONE?
+            (address==0x400068b4?esp8266_rom_phy::START_TX_TONE:address==0x4000698c?esp8266_rom_phy::STOP_TX_TONE:
+             address==0x4000650c?esp8266_rom_phy::SET_TXCLK_EN:esp8266_rom_phy::SET_RXCLK_EN):
+            entry->operation==ROM_8266_EN_PWDET?esp8266_rom_phy::EN_PWDET:
+            entry->operation==ROM_8266_PBUS_MODE?
+            (address==0x4000737c?esp8266_rom_phy::PBUS_DEBUG:
+             address==0x40007410?esp8266_rom_phy::PBUS_ENTER_DEBUG:
+             address==0x40007448?esp8266_rom_phy::PBUS_EXIT_DEBUG:
+             address==0x40007688?esp8266_rom_phy::PBUS_RX_OFF:
+             address==0x400076cc?esp8266_rom_phy::PBUS_RX_ON:
+             address==0x40007740?esp8266_rom_phy::PBUS_TX_ON:esp8266_rom_phy::PBUS_TX_ON_LOW):
+            entry->operation==ROM_8266_SAR_INIT?esp8266_rom_phy::SAR_INIT:
+            entry->operation==ROM_8266_ANALOG_SEQUENCE?
+            (address==0x4000711c?esp8266_rom_phy::RX_INIT:address==0x4000718c?esp8266_rom_phy::TX_INIT:
+                address==0x40007868?esp8266_rom_phy::RFPLL_RESET:
+                address==0x4000781c?esp8266_rom_phy::RFPLL_INIT:esp8266_rom_phy::RFPLL_SETFREQ):
+            entry->operation==ROM_8266_PBUS_WORKMODE?esp8266_rom_phy::PBUS_WORKMODE:
+            entry->operation==ROM_8266_PBUS_TX_OFF?esp8266_rom_phy::PBUS_TX_OFF:
+            entry->operation==ROM_8266_I2C_READ_MASK?esp8266_rom_phy::MASK_READ:esp8266_rom_phy::MASK_WRITE);
+        redirected=true;
+        break;
+    }
+    case ROM_8266_I2C_READ: case ROM_8266_I2C_WRITE: {
+        /* Native ROM uses host*4 and forwards the complete command to the
+         * analog I2C engine. Keep its validation, calibration side effects,
+         * read-only results and host/register isolation in the MMIO model.
+         * The engine completes commands synchronously, as native polling of
+         * BUSY observes. Masked wrappers execute as guest code because
+         * they call through the SDK-patchable PHY function table. */
+        const u32 address=0x60000d00u+(b<<2);
+        u32 command=a|(c<<8),status=0;
+        if(entry->operation==ROM_8266_I2C_WRITE)
+            command|=0x01000000u|(active_cpu().rom_argument(3)<<16);
+        ok=write(address,4,command) && read(address,4,status,false);
+        ret=entry->operation==ROM_8266_I2C_READ?(status>>16)&255:address-0x300;
+        break;
+    }
+    case ROM_8266_PBUS_FORCE_TEST: {
+        /* Silicon rom_pbus_force_test starts a PBUS transaction, waits for
+         * BUSY31, then clears START1. The MMIO device owns packed bank data
+         * and selector validation; the ROM helper only drives that bus. */
+        u32 control=0,status=0;
+        ok=read(0x60000594,4,control,false) &&
+            write(0x60000594,4,(control&0xffff0001u)|(b<<14)|(c<<5)|(a<<2)|2) &&
+            read(0x600005a0,4,status,false);
+        if(ok && (status&0x80000000u))ok=fault("PBUS transaction remains busy",0x600005a0);
+        if(ok)ok=read(0x60000594,4,control,false) && write(0x60000594,4,control&~2u);
+        ret=0x60000200u; // Native void function leaves its peripheral base in a2.
+        break;
+    }
+    case ROM_8266_PBUS_READ: {
+        /* The native helper follows a writable ROM-initialized byte table,
+         * including its byte-index wrap and register4 alias of register3. */
+        u32 offset=0,value=0;
+        ok=read(esp8266_rom_phy::PBUS_OFFSETS+a,1,offset,false);
+        const unsigned index=(offset+(b==4?2:b-1))&255;
+        const unsigned shift=index==12?0:18-9*(index%3);
+        if(ok)ok=read(0x600005a4u+4*(index/3),4,value,false);
+        ret=(value>>shift)&0x1ffu;
+        break;
+    }
+    case ROM_8266_TX_MAC_ENABLE: case ROM_8266_TX_MAC_DISABLE: {
+        /* Native ROM 40006a98/40006ad4 adjusts MAC power-switch timing,
+         * then controls TX. Preserve the final void-return clobber. */
+        u32 timing=0,control=0;
+        const bool enable=entry->operation==ROM_8266_TX_MAC_ENABLE;
+        ok=read(0x3ff20de0,4,timing,false) &&
+            write(0x3ff20de0,4,(timing&0xfcu)|((timing>>1)&0x7f800000u)|(enable?0u:3u)) &&
+            read(0x3ff20c94,4,control,false);
+        ret=enable?control|1:control&~1u;
+        if(ok)ok=write(0x3ff20c94,4,ret);
+        break;
+    }
+    case ROM_8266_PHY_REGISTER: {
+        /* Silicon ROM leaf helpers update configuration through the normal
+         * bus. Preserve unrelated bits and native low-byte sign behavior. */
+        u32 value=0;
+        if(address==0x4000610c) {
+            const u32 threshold=(a&0x80u)?0x1fc00u:(a<<10);
+            const u32 gain=(a&0x80u)?254u:(a<<1);
+            ok=read(0x60009c28,4,value,false) &&
+                write(0x60009c28,4,(value&0xfffe03ffu)|threshold) &&
+                read(0x60009d24,4,value,false) &&
+                write(0x60009d24,4,(value&0xffffff01u)|gain);
+            ret=a;
+        } else {
+            const u32 reg=address==0x40007804?0x60000710u:0x60009b00u;
+            ok=read(reg,4,value,false);
+            ret=address==0x400060d0?(value|0x10000000u):
+                address==0x400060ec?(value&0xefffffffu):(value&0xc3ffffffu);
+            ok=ok && write(reg,4,ret);
+        }
+        break;
+    }
     case ROM_PHY_GET_ROMFUNCS:
+        if(chip_==esp::CHIP_ESP8266) {
+            ok=read(esp8266_rom_phy::POINTER,4,ret,false);
+            break;
+        }
         for (unsigned i = 0; i < 128; ++i) {
             u32 fn = 0x400044c0u;
             if (i == 0x29 || i == 0x37) fn = 0x400044c4u;
@@ -1764,6 +2216,14 @@ bool EspMachine::rom_service(u32 address,XtensaResult &result)
                 crc = (crc << 1) ^ ((crc & 0x80000000u) ? 0x04c11db7u : 0);
         }
         ret = ~crc; break;
+    }
+    case ROM_8266_CRYPTO: {
+        u32 args[7]={a,b,c,active_cpu().rom_argument(3),active_cpu().rom_argument(4),
+            active_cpu().rom_argument(5),0};
+        if(address==0x4000ba48)ok=rom_argument(6,args[6]);
+        if(ok)ok=esp8266_rom_crypto::call(*this,address,args,ret,&text);
+        if(!ok && diagnostic_.empty())fault(text.c_str(),address);
+        break;
     }
     case ROM_MD5_INIT: {
         Md5Context ctx;
@@ -2060,7 +2520,7 @@ bool EspMachine::rom_service(u32 address,XtensaResult &result)
         u32 c_arg = active_cpu().rom_argument(2), d_arg = active_cpu().rom_argument(3);
         s64 op1 = (s64)((u64)a | ((u64)b << 32)), op2 = (s64)((u64)c_arg | ((u64)d_arg << 32));
         if (!op2) { ok = fault("ROM divide by zero", address); break; }
-        s64 res = op1 % op2; u64 bits = (u64)res;
+        u64 bits = op2 == -1 ? 0 : (u64)(op1 % op2);
         active_cpu().set_reg(active_cpu().pending_call_increment() * 4 + 3, (u32)(bits >> 32));
         ret = (u32)bits; break;
     }
@@ -2120,9 +2580,9 @@ bool EspMachine::rom_service(u32 address,XtensaResult &result)
         float f = (float)val;
         memcpy(&ret, &f, 4); break;
     }
-    case ROM_FLOAT_DI_DF: {
-        s64 val = (s64)((u64)a | ((u64)b << 32));
-        double d = (double)val;
+    case ROM_FLOAT_DI_DF: case ROM_FLOAT_UND_DF: {
+        const u64 val=(u64)a|((u64)b<<32);
+        const double d=entry->operation==ROM_FLOAT_UND_DF?(double)val:(double)(s64)val;
         u64 bits; memcpy(&bits, &d, 8);
         active_cpu().set_reg(active_cpu().pending_call_increment() * 4 + 3, (u32)(bits >> 32));
         ret = (u32)bits; break;
@@ -2245,6 +2705,24 @@ bool EspMachine::rom_service(u32 address,XtensaResult &result)
             ok = write(b, 1, c & 0xff);
             ret = 1;
         }
+        break;
+    }
+    case ROM_SYSCALL_NONREENT: {
+        u32 target=0,slot=0;
+        switch(address) {
+        case 0x40001778:target=0x4000bd3c;slot=19;break;
+        case 0x4000178c:target=0x4000bd54;slot=20;break;
+        case 0x400017dc:target=0x4000bda8;slot=23;break;
+        case 0x400017f4:target=0x4000bce4;slot=15;break;
+        case 0x40001808:target=0x4000bc40;slot=8;break;
+        case 0x4000181c:target=0x4000bd70;slot=21;break;
+        }
+        u32 table=0,getreent=0,callback=0;
+        ok=read(active_core_?0x3ffae01cu:0x3ffae020u,4,table,false) && table &&
+            read(table,4,getreent,false) && getreent && read(table+slot*4,4,callback,false) && callback;
+        if(!ok) {ok=fault("ESP32 syscall callbacks are not installed",address);break;}
+        active_cpu().set_reg(active_cpu().pending_call_increment()*4+5,target);
+        active_cpu().set_pc(0x40000244u);redirected=true;
         break;
     }
     case ROM_SYSCALL_STUB: {

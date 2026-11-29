@@ -16,5 +16,6 @@ const u32 MAC_TIMERS_8266=0xff950000;
 const u32 RTC_IO=0xff970000;
 const u32 PHY_ESP32=0xff980000;
 const u32 RADIO_8266=0xff990000;
+const u32 BLUETOOTH_ESP32=0xff9a0000;
 }
 #endif

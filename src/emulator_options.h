@@ -11,6 +11,7 @@ static const u64 CONSOLE_RX_HOLDOFF_INSNS = 2000000;
 struct BuildOptions {
     std::string chip;
     std::string rom_path; /* optional silicon ROM ELF, separate from flash */
+    bool rom_hle; /* accelerate validated leaf ROM calls when rom_path is set */
     unsigned xtal_mhz; /* zero selects the chip's default crystal */
     unsigned psram_mb; /* optional external ESP32 SPI RAM, absent by default */
     bool with_boot;
@@ -28,10 +29,13 @@ struct BuildOptions {
     int ble_core; /* -1 auto, 0 off, 1 on */
     bool wifi;
     std::map<int, int> gpio_inputs;
+    /* ESP input keys: ADC1 channels 0..7; ADC2 channels 0..9 encoded 16..25.
+     * ESP8266 TOUT uses 0. Voltage inputs are in millivolts. */
     std::map<int, int> adc_inputs;
+    std::map<int, int> adc_voltage_inputs;
     StrList deep_sleep_wakes;
     BuildOptions()
-        : chip("BK7231"), xtal_mhz(0), psram_mb(0), with_boot(false), only_uart(false), uart1_hex(false),
+        : chip("BK7231"), rom_hle(false), xtal_mhz(0), psram_mb(0), with_boot(false), only_uart(false), uart1_hex(false),
           uart1_rx_delay(CONSOLE_RX_HOLDOFF_INSNS), uart1_rx_delay_set(false),
           tuyamcu(false), tuyamcu_raw(false), xvr_selfclear(false), ble_core(-1), wifi(false) {}
 };

@@ -14,6 +14,9 @@ public:
     virtual ~XtensaBus() {}
     virtual bool read(u32 address, unsigned size, u32 &value, bool instruction) = 0;
     virtual bool write(u32 address, unsigned size, u32 value) = 0;
+    /* A bus may fetch a whole instruction from contiguous executable memory.
+     * The default preserves bytewise fault addresses at mapping boundaries. */
+    virtual bool fetch_instruction(u32 address, u32 &opcode, unsigned &length, u32 &fault);
     virtual bool external_read(u32, u32 &) { return false; }
     virtual bool external_write(u32, u32) { return false; }
 };
@@ -38,6 +41,7 @@ public:
     explicit XtensaCpu(XtensaBus &bus, bool windowed = false);
     void reset(u32 pc);
     void set_processor_id(u32 id) { processor_id_=id;sr_[XT_SR_PRID]=id; }
+    void set_config_ids(u32 id0, u32 id1) { config_id0_=id0;config_id1_=id1;sr_[176]=id0;sr_[208]=id1; }
     XtensaResult step();
     XtensaResult run(u64 count);
     u32 reg(unsigned index) const;
@@ -77,7 +81,7 @@ private:
     bool waiting_;
     u32 ar_[64], sr_[256], ur_[256], fr_[16];
     u8 instruction_attr_[8], data_attr_[8];
-    u32 pc_, instruction_, fault_address_, processor_id_;
+    u32 pc_, instruction_, fault_address_, processor_id_, config_id0_, config_id1_;
     u64 instructions_;
     unsigned pending_call_;
     XtensaResult data_read(u32 addr, unsigned size, u32 &value);

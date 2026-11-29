@@ -8,7 +8,7 @@ int checks;
 bool controller(esp::Chip chip)
 {
     std::map<u32,u32> regs; Bytes flash(0x20000,'\xff'); u32 value;
-    const u32 base = chip == esp::CHIP_ESP32 ? 0x3ff42000 : 0x60000100;
+    const u32 base = chip == esp::CHIP_ESP32 ? 0x3ff42000 : 0x60000200;
     const u32 buffer = base + (chip == esp::CHIP_ESP32 ? 0x80 : 0x40);
     std::string error;
     CHECK(esp_spi::read(chip,regs,flash,base+0x1c,value) == esp_spi::OK);

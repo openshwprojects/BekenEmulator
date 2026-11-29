@@ -35,8 +35,9 @@ void setup(DmaRam &ram,Esp8266WifiDma::Registers &regs,unsigned queue=0,bool mul
     const u32 block=0x3ff20dc0-24*queue;
     Bytes frame(24,'\0');frame[0]=0x40;frame[4]=multicast?char(255):2;
     ram.memory.replace(0x10000,frame.size(),frame);
-    ram.descriptor(0x3ffe8000,0x3fff0000,24,0);
-    regs[block]=0;regs[block+8]=24|(11u<<12); // 6Mbps OFDM
+    ram.memory.replace(0x10018,4,"FCS!",4); // reserved bytes are not transmitted
+    ram.descriptor(0x3ffe8000,0x3fff0000,28,0);
+    regs[block]=0;regs[block+8]=28|(11u<<12); // 6Mbps OFDM; PHY includes FCS
 }
 Bytes receive_setup(DmaRam &ram,Esp8266WifiDma::Registers &regs)
 {
@@ -218,6 +219,35 @@ int receive_tests()
     RX_CHECK(dma.receive(regs,frame,info,0,&error)==Esp8266WifiDma::RX_ACCEPTED);
     dma.advance(regs,5600);
     RX_CHECK(ram.read(0x3fff0000,4,value,false) && (value&0xf0001000u)==0x40001000u);
+    /* AP+STA exact filters from the real OBK8266 SDK: a broadcast probe
+     * belongs to both enabled BSSIDs, without claiming either unicast DA.
+     * BSSID1 is what makes ppTask select hostap_input instead of STA input. */
+    dma.reset();frame=receive_setup(ram,regs);
+    frame.replace(4,6,Bytes(6,char(0xff)));
+    frame.replace(16,6,Bytes(6,char(0xff)));
+    regs[0x3ff20c28]=0xffffffff;regs[0x3ff20c2c]=0xffff;
+    regs[0x3ff20c30]=0x8234fe1a;regs[0x3ff20c34]=0x166;
+    regs[0x3ff20c40]=0xffffffff;regs[0x3ff20c44]=0x1ffff;
+    RX_CHECK(dma.receive(regs,frame,info,0,&error)==Esp8266WifiDma::RX_ACCEPTED);
+    dma.advance(regs,5600);
+    RX_CHECK(ram.read(0x3fff0000,4,value,false) && (value&0xf0001000u)==0xc0001000u);
+    dma.reset();frame=receive_setup(ram,regs);
+    frame.replace(4,6,Bytes(6,char(0xff)));
+    frame.replace(16,6,Bytes(6,char(0xff)));
+    regs[0x3ff20c3c]=0; // disabled BSSID0 must not gain a broadcast match
+    regs[0x3ff20c30]=0x8234fe1a;regs[0x3ff20c34]=0x166;
+    regs[0x3ff20c40]=0xffffffff;regs[0x3ff20c44]=0x1ffff;
+    RX_CHECK(dma.receive(regs,frame,info,0,&error)==Esp8266WifiDma::RX_ACCEPTED);
+    dma.advance(regs,5600);
+    RX_CHECK(ram.read(0x3fff0000,4,value,false) && (value&0xf0001000u)==0x80001000u);
+    dma.reset();regs[0x3ff20c44]=0;
+    RX_CHECK(dma.receive(regs,frame,info,0,&error)==Esp8266WifiDma::RX_FILTERED);
+    regs[0x3ff20c44]=0x1ffff;frame[21]=char(0xfe);
+    /* A broadcast receiver does not promote an unrelated or nearly
+     * broadcast BSSID, and all filter failures leave descriptors intact. */
+    const Bytes before_bssid_filter=ram.memory;
+    RX_CHECK(dma.receive(regs,frame,info,0,&error)==Esp8266WifiDma::RX_FILTERED);
+    RX_CHECK(ram.memory==before_bssid_filter && !dma.next_event_ticks(0,ticks));
     dma.reset();frame=receive_setup(ram,regs);regs[0x3ff20c58]=0xffffff00;
     frame[4]=6; // guest mask deliberately ignores the first MAC octet
     RX_CHECK(dma.receive(regs,frame,info,0,&error)==Esp8266WifiDma::RX_ACCEPTED);
@@ -294,17 +324,17 @@ int esp8266_wifi_dma_tests()
     CHECK(dma.completed_frames().back().outcome==Esp8266WifiDma::SUCCESS);
     /* ESP8266 TRM3.3.2 explicitly says the MAC ignores descriptor owner. */
     dma.reset();regs.clear();setup(ram,regs);
-    ram.write(0x3ffe8000,4,0x40000000u|24|(24u<<12));
+    ram.write(0x3ffe8000,4,0x40000000u|28|(28u<<12));
     CHECK(dma.write(regs,0x3ff20dc4,0xc1028000,0,&error)==Esp8266WifiDma::ACCEPTED);
     dma.advance(regs,70*80);
     CHECK(dma.transmissions()==1 && dma.completed_frames().back().outcome==Esp8266WifiDma::SUCCESS);
-    CHECK(ram.read(0x3ffe8000,4,value,false) && value==(0x40000000u|24|(24u<<12)));
+    CHECK(ram.read(0x3ffe8000,4,value,false) && value==(0x40000000u|28|(28u<<12)));
     /* Real SDK TX descriptors set length but leave RX capacity at zero.
      * Neither zero nor a smaller nonzero capacity constrains a TX read. */
     dma.set_air(0);
     for(unsigned capacity=0;capacity<2;++capacity) {
         dma.reset();regs.clear();setup(ram,regs);
-        ram.write(0x3ffe8000,4,0xc0000000u|capacity|(24u<<12));
+        ram.write(0x3ffe8000,4,0xc0000000u|capacity|(28u<<12));
         CHECK(dma.write(regs,0x3ff20dc4,0xc1028000,0,&error)==Esp8266WifiDma::ACCEPTED);
         dma.advance(regs,70*80);
         CHECK(dma.transmissions()==1 && dma.completed_frames().back().bytes.size()==24);
@@ -313,11 +343,13 @@ int esp8266_wifi_dma_tests()
     /* Actual Gosund TX descriptor: all five hardware-reserved bits are1.
      * The ROM and SDK preserve them; DMA must use buf_ptr unchanged. */
     dma.reset();regs.clear();setup(ram,regs);dma.set_air(0);
-    Bytes reused_frame(51,'\0');reused_frame[0]=0x40;reused_frame[4]=(char)0xff;
+    Bytes reused_frame(47,'\0');reused_frame[0]=0x40;reused_frame[4]=(char)0xff;
     ram.memory.replace(0x10000,reused_frame.size(),reused_frame);
+    ram.memory.replace(0x1002f,4,"FCS!",4);
     ram.write(0x3ffe8000,4,0xdf0335b8u);regs[0x3ff20dc8]=51|(11u<<12);
     CHECK(dma.write(regs,0x3ff20dc4,0xc0028000,0,&error)==Esp8266WifiDma::ACCEPTED);
-    dma.advance(regs,106*80);
+    CHECK(dma.next_event_ticks(0,ticks) && ticks==98*80);
+    dma.advance(regs,98*80);
     CHECK(dma.transmissions()==1 && dma.completed_frames().back().bytes==reused_frame);
     CHECK(ram.read(0x3ffe8000,4,value,false) && value==0xdf0335b8u);
     dma.set_air(&peer);
@@ -329,7 +361,7 @@ int esp8266_wifi_dma_tests()
     CHECK(dma.write(regs,0x3ff20dc4,0xc1028000,0,&error)==Esp8266WifiDma::REJECTED);
     setup(ram,regs);ram.fail_read=0x3ffe8004;
     CHECK(dma.write(regs,0x3ff20dc4,0xc1028000,0,&error)==Esp8266WifiDma::REJECTED);
-    ram.fail_read=0;ram.write(0x3ffe8000,4,0xc001900c);
+    ram.fail_read=0;ram.write(0x3ffe8000,4,0xc001d00c);
     CHECK(dma.write(regs,0x3ff20dc4,0xc1028000,0,&error)==Esp8266WifiDma::REJECTED);
     setup(ram,regs);ram.write(0x3ffe8000,4,0x80018000);
     CHECK(dma.write(regs,0x3ff20dc4,0xc1028000,0,&error)==Esp8266WifiDma::REJECTED);
@@ -348,12 +380,29 @@ int esp8266_wifi_dma_tests()
      * to a unicast destination explicitly configured without an ACK. */
     dma.set_air(0);setup(ram,regs,0,false);
     ram.descriptor(0x3ffe8000,0x3fff0000,12,0x3ffe8010,false);
-    ram.descriptor(0x3ffe8010,0x3fff000c,12,0);
+    ram.descriptor(0x3ffe8010,0x3fff000c,16,0);
     ram.memory[0x10017]=0x5a;
     CHECK(dma.write(regs,0x3ff20dc4,0xc0028000,0,&error)==Esp8266WifiDma::ACCEPTED);
     dma.advance(regs,70*80);
     CHECK(dma.completed_frames().back().bytes.size()==24 && dma.completed_frames().back().bytes[23]==0x5a);
     CHECK(dma.completed_frames().back().outcome==Esp8266WifiDma::SUCCESS);
+    /* A reserved FCS can straddle descriptors. All its bytes are validated
+     * by DMA but excluded from the delivered MAC frame and counted once
+     * in airtime. Hardware replaces nonzero reservation contents. */
+    dma.reset();regs.clear();setup(ram,regs);
+    const Bytes expected=ram.memory.substr(0x10000,24);
+    ram.descriptor(0x3ffe8000,0x3fff0000,26,0x3ffe8010,false);
+    ram.descriptor(0x3ffe8010,0x3fff001a,2,0);
+    const Bytes before_fcs=ram.memory;
+    CHECK(dma.write(regs,0x3ff20dc4,0xc0028000,0,&error)==Esp8266WifiDma::ACCEPTED);
+    CHECK(dma.next_event_ticks(0,ticks) && ticks==70*80);
+    dma.advance(regs,70*80);
+    CHECK(dma.completed_frames().back().bytes==expected && ram.memory==before_fcs);
+    dma.reset();regs.clear();setup(ram,regs);
+    regs[0x3ff20dc8]=13|(11u<<12);
+    const Bytes before_short=ram.memory;
+    CHECK(dma.write(regs,0x3ff20dc4,0xc0028000,0,&error)==Esp8266WifiDma::REJECTED);
+    CHECK(ram.memory==before_short && dma.transmissions()==0 && !esp8266_wdev::interrupt(regs));
     /* Backoff and serialized queues cannot overwrite the shared completion
      * status before the guest has acknowledged its pending event bits. */
     dma.reset();regs.clear();setup(ram,regs);
@@ -385,7 +434,7 @@ int esp8266_wifi_dma_tests()
     dma.advance(regs,1000000);
     CHECK(dma.transmissions()==0 && !dma.inflight() && !dma.next_event_ticks(1000000,ticks));
     /* CCK1Mbps includes its long192us PLCP. */
-    dma.reset();regs.clear();setup(ram,regs);regs[0x3ff20dc8]=24;
+    dma.reset();regs.clear();setup(ram,regs);regs[0x3ff20dc8]=28;
     CHECK(dma.write(regs,0x3ff20dc4,0xc0028000,0,&error)==Esp8266WifiDma::ACCEPTED);
     CHECK(dma.next_event_ticks(0,ticks) && ticks==(192+28*8)*80);
 #ifndef ESP8266_WIFI_DMA_TEST_MAIN
@@ -402,9 +451,9 @@ int esp8266_wifi_dma_tests()
     machine.cpu().set_special(XT_SR_VECBASE,image.entry_point);
     machine.cpu().set_special(XT_SR_PS,0);
     machine.cpu().set_special(XT_SR_INTENABLE,1);
-    CHECK(machine.write(0x3ffe8000,4,0xc0018018) && machine.write(0x3ffe8004,4,0x3fff0000) && machine.write(0x3ffe8008,4,0));
+    CHECK(machine.write(0x3ffe8000,4,0xc001c01c) && machine.write(0x3ffe8004,4,0x3fff0000) && machine.write(0x3ffe8008,4,0));
     CHECK(machine.write(0x3fff0000,4,0x40) && machine.write(0x3fff0004,4,0xffffffff));
-    CHECK(machine.write(0x3ff20dc8,4,24|(11u<<12)));
+    CHECK(machine.write(0x3ff20dc8,4,28|(11u<<12)));
     CHECK(machine.write(0x3ff20c18,4,1u<<19)); // start masked; completion wakes CPU
     CHECK(machine.write(0x3ff20dc4,4,0xc0028000));
     CHECK(machine.read(0x3ff20410,4,value,false) && (value&15)==1);

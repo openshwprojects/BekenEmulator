@@ -1,4 +1,6 @@
 #include "esp/esp_machine.h"
+#include "esp/esp_rom.h"
+#include "esp8266/esp8266_rom_phy.h"
 
 bool EspMachine::load_rom(const Bytes &image,std::string *error)
 {
@@ -25,6 +27,9 @@ bool valid_rom_address(esp::Chip chip, u32 address, size_t size)
     if (chip == esp::CHIP_ESP32)
         return inside(address, size, 0x40000000, 0x40070000)
             || inside(address, size, 0x3ff90000, 0x3ffa0000);
+    if (chip == esp::CHIP_ESP32S3)
+        return inside(address, size, 0x40000000, 0x40060000)
+            || inside(address, size, 0x3ff00000, 0x3ff20000);
     return inside(address, size, 0x40000000, 0x40010000);
 }
 
@@ -127,7 +132,7 @@ void lx6_app_rom_view(u32 address,Bytes &bytes)
 {
     for(size_t i=(0u-address)&3;i+4<=bytes.size();i+=4) {
         const u32 value=rd32le((const u8 *)bytes.data()+i);
-        if(value>=0x3ffe0010 && value<=0x3ffe3f20)wr32le(&bytes[i],value+0x3f10);
+        if(value>=0x3ffe0010 && value<=0x3ffe3f20)wr32le(&bytes[i],esp_rom::private_ram(value,1));
     }
 }
 
@@ -203,6 +208,84 @@ void lx106_flash_handoff(std::vector<RomSegment> &segments)
     initializer.initialize_ram=true;initializer.data=literal;
     segments.push_back(initializer);
 }
+bool lx7_rom_stores(std::vector<RomSegment> &segments, std::string *error)
+{
+    Bytes bytes;
+    if (!rom_slice(segments, 0x40000505, 6, bytes) || bytes != H("41 c8 ff 51 c9 ff")) return true;
+    if (!rom_slice(segments, 0x40000428, 8, bytes)) return false;
+    const u32 table = rd32le((const u8 *)bytes.data()), end = rd32le((const u8 *)bytes.data() + 4);
+    if (table > end || ((end - table) & 15) || end - table > 16384 ||
+        !inside(table, end - table, 0x40000000, 0x40060000)) {
+        if (error) *error = "Invalid LX7 ROM initializer table bounds.";
+        return false;
+    }
+    for (u32 p = table; p < end; p += 16) {
+        if (!rom_slice(segments, p, 16, bytes)) {
+            if (error) *error = "Missing LX7 ROM initializer table bytes.";
+            return false;
+        }
+        const u8 *b = (const u8 *)bytes.data();
+        u32 first = rd32le(b), last = rd32le(b + 4), source = rd32le(b + 8), always = rd32le(b + 12);
+        if (first > last || ((first | source) & 3) || always > 1 ||
+            !inside(first, last - first, 0x3fc88000, 0x3fd00000) ||
+            !inside(source, last - first, 0x40000000, 0x40060000)) {
+            if (error) *error = "Invalid LX7 ROM initializer table entry.";
+            return false;
+        }
+        lx6_store_section(segments, first, last, source);
+    }
+    if (table >= 0x4000000c && rom_slice(segments, table - 12, 12, bytes)) {
+        const u8 *b = (const u8 *)bytes.data();
+        u32 first = rd32le(b), last = rd32le(b + 4), source = rd32le(b + 8);
+        if (first < last && inside(first, last - first, 0x3fc88000, 0x3fd00000) &&
+            inside(source, last - first, 0x40000000, 0x40060000))
+            lx6_store_section(segments, first, last, source);
+    }
+    return true;
+}
+
+void lx7_flash_handoff(std::vector<RomSegment> &segments, u32 cpu_mhz)
+{
+    Bytes code, literal;
+    /* Derive s_ticks_per_us from ets_update_cpu_frequency (ENTRY; L32R; S32I.N; RETW.N). */
+    const u32 updater = 0x40041a84;
+    if (rom_slice(segments, updater, 10, code) && !code.compare(0, 4, H("36 41 00 81")) &&
+        !code.compare(6, 4, H("29 08 1d f0"))) {
+        const u32 disp = 0xfffc0000u | (u32(rd16le((const u8 *)code.data() + 4)) << 2);
+        if (rom_slice(segments, ((updater + 6) & ~3u) + disp, 4, literal)) {
+            const u32 variable = rd32le((const u8 *)literal.data());
+            if (!(variable & 3) && inside(variable, 4, 0x3fc88000, 0x3fd00000)) {
+                RomSegment init;
+                init.address = init.physical_address = variable;
+                init.initialize_ram = true;
+                init.data.assign(4, '\0');
+                wr32le(&init.data[0], cpu_mhz);
+                segments.push_back(init);
+            }
+        }
+    }
+    /* Derive _putc1 and ets_write_char_uart from ets_install_uart_printf. */
+    const u32 installer = 0x4004421c;
+    if (rom_slice(segments, installer, 13, code) && !code.compare(0, 4, H("36 41 00 81")) &&
+        (u8)code[6] == 0x91 && !code.compare(9, 4, H("99 08 1d f0"))) {
+        const u32 disp_var = 0xfffc0000u | (u32(rd16le((const u8 *)code.data() + 4)) << 2);
+        const u32 disp_cb = 0xfffc0000u | (u32(rd16le((const u8 *)code.data() + 7)) << 2);
+        Bytes var_lit, cb_lit;
+        if (rom_slice(segments, ((installer + 6) & ~3u) + disp_var, 4, var_lit) &&
+            rom_slice(segments, ((installer + 9) & ~3u) + disp_cb, 4, cb_lit)) {
+            const u32 putc1_var = rd32le((const u8 *)var_lit.data());
+            const u32 callback = rd32le((const u8 *)cb_lit.data());
+            if (!(putc1_var & 3) && inside(putc1_var, 4, 0x3fc88000, 0x3fd00000) &&
+                inside(callback, 1, 0x40000000, 0x40060000) && rom_slice(segments, callback, 1, code)) {
+                RomSegment init;
+                init.address = init.physical_address = putc1_var;
+                init.initialize_ram = true;
+                init.data = cb_lit;
+                segments.push_back(init);
+            }
+        }
+    }
+}
 }
 
 bool EspMachine::load_rom(const std::vector<RomSegment> &input_segments, std::string *error)
@@ -216,20 +299,29 @@ bool EspMachine::load_rom(const std::vector<RomSegment> &input_segments, std::st
     if (chip_ == esp::CHIP_ESP8266) lx106_flash_handoff(segments);
     if (chip_ == esp::CHIP_ESP32 && !lx6_rom_stores(segments,error)) return false;
     if (chip_ == esp::CHIP_ESP32) lx6_flash_handoff(segments,cpu_mhz_);
+    if (chip_ == esp::CHIP_ESP32S3 && !lx7_rom_stores(segments, error)) return false;
+    if (chip_ == esp::CHIP_ESP32S3) lx7_flash_handoff(segments, cpu_mhz_);
     const bool core_views=chip_==esp::CHIP_ESP32 && lx6_private_rom_views(segments);
-    /* Remove default placeholder ROM vectors if an incoming segment provides them. */
+    /* Plan replacement of default vectors, but leave them intact until the
+     * complete mapping has passed validation. A rejected image is atomic. */
+    std::vector<bool> replaced(regions_.size(),false);
+    /* No synthetic callback code may shadow a supplied silicon ROM, even
+     * when a partial ELF does not cover the bridge's private address. Keep
+     * replacement atomic with the complete mapping validation below. */
+    if(chip_==esp::CHIP_ESP8266)for(size_t j=0;j<regions_.size();++j)
+        if(regions_[j].base==esp8266_rom_phy::BRIDGE_BASE &&
+           !regions_[j].writable && !regions_[j].flash_mapped &&
+           regions_[j].bytes==esp8266_rom_phy::bridge_code())replaced[j]=true;
     for (size_t k = 0; k < segments.size(); ++k) {
         if (segments[k].initialize_ram) continue;
         u32 seg_base = segments[k].address;
         u32 seg_size = (u32)segments[k].data.size();
-        for (size_t j = 0; j < regions_.size(); ) {
+        for (size_t j = 0; j < regions_.size(); ++j) {
             if (!regions_[j].writable && !regions_[j].flash_mapped &&
                 regions_[j].base == 0x40000000 && regions_[j].bytes.size() <= 0x400 &&
                 (u64)seg_base < (u64)regions_[j].base + regions_[j].bytes.size() &&
                 (u64)regions_[j].base < (u64)seg_base + seg_size) {
-                regions_.erase(regions_.begin() + j);
-            } else {
-                ++j;
+                replaced[j]=true;
             }
         }
     }
@@ -256,6 +348,7 @@ bool EspMachine::load_rom(const std::vector<RomSegment> &input_segments, std::st
             for(unsigned core=0;core<(core_views?2u:1u);++core) {
                 const unsigned mask=core_views?(1u<<core):3u;
                 for (size_t j = 0; j < regions_.size() + mapped.size(); ++j) {
+                    if(j<regions_.size() && replaced[j])continue;
                     const Region &r = j < regions_.size() ? regions_[j] : mapped[j - regions_.size()];
                     if ((r.core_mask&mask) && (u64)address < (u64)r.base + r.bytes.size() &&
                         (u64)r.base < (u64)address + s.data.size()) {
@@ -270,6 +363,8 @@ bool EspMachine::load_rom(const std::vector<RomSegment> &input_segments, std::st
             }
         }
     }
+    for(size_t j=regions_.size();j>0;--j)
+        if(replaced[j-1])regions_.erase(regions_.begin()+j-1);
     regions_.insert(regions_.end(), mapped.begin(), mapped.end());
     for (size_t i = 0; i < segments.size(); ++i) {
         const RomSegment &s = segments[i];

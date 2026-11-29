@@ -40,19 +40,17 @@ jobs:
 
     - name: Backend, Xtensa and shared/ESP8266 hardware self-tests
       run: >-
-        ./unittests backends esp_image xtensa esp_machine esp_timing
-        esp_clocked_devices esp8266_radio esp_wifi_acceptance esp_spi
-        esp_exceptions esp_uart esp_resets esp_gpio rom_image
+        ./unittests backends esp_image xtensa esp_machine esp_adc esp_timing
+        esp_clocked_devices esp8266_radio esp8266_rom_crypto esp_wifi_acceptance esp_wifi_receiver esp_wifi_crypto esp_spi esp8266_hspi
+        esp_exceptions esp_uart esp_resets esp_gpio esp_rom_gpio rom_image
         esp_acceptance esp8266_timers esp8266_watchdog esp8266_wdev
         esp8266_mac_timers esp8266_wifi_dma esp_wifi esp_rf_math
 
-    # Temporarily disabled during ESP32 bring-up. Keep these suites separate
-    # so they can be restored without changing shared or ESP8266 coverage.
-    # - name: ESP32-specific hardware self-tests
-    #   run: >-
-    #     ./unittests esp32_mmio esp_interrupts esp_eri esp32_rng esp_multicore esp_memory
-    #     esp_psram esp32_frc esp_aes esp_cache_faults esp_rtc_io
-    #     esp32_analog esp32_phy
+    - name: ESP32-specific hardware self-tests
+      run: >-
+        ./unittests esp32_mmio esp32_rom_syscalls esp_interrupts esp_eri esp32_rng esp32_adc2 esp_multicore esp_memory
+        esp_psram esp32_frc esp_aes esp_cache_faults esp_rtc_io
+        esp32_analog esp32_phy esp32_bluetooth esp32_ble_radio esp32_ble_machine esp32_ledc esp32_i2c esp32_spi esp32_spi_dma esp32_wifi_dma esp32s3
 
     - name: BLE core register model self-tests (no firmware)
       run: ./unittests blecore
@@ -76,7 +74,7 @@ jobs:
       run: ./unittests wifipeer
 
     - name: WPA2 (protected network) self-tests (no firmware)
-      run: ./unittests wpa2
+      run: ./unittests wpa2 wpa2_ccmp wpa2_tkip wpa2_supplicant
 
     - name: Chip descriptor, peripheral, and timer model self-tests
       run: ./unittests periph chips timers

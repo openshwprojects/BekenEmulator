@@ -47,9 +47,36 @@ const Bytes &RSN_IE()
     return ie;
 }
 
+const Bytes &group_rsn_ie(bool tkip)
+{
+    if(!tkip)return RSN_IE();
+    static const Bytes mixed=RSN_IE().substr(0,7)+Bytes(1,char(2))+RSN_IE().substr(8);
+    return mixed;
+}
+
 Bytes pmk(const Bytes &passphrase, const Bytes &ssid)
 {
     return pbkdf2_hmac_sha1(passphrase, ssid, 4096, 32);
+}
+
+Bytes credential_key(const Bytes &credential, const Bytes &ssid)
+{
+    if (ssid.empty() || ssid.size() > 32) return Bytes();
+    if (credential.size() == 64) {
+        Bytes key(32, char(0));
+        for (size_t i = 0; i < 64; ++i) {
+            const unsigned c = (u8)credential[i];
+            const unsigned digit = c >= '0' && c <= '9' ? c-'0' :
+                c >= 'a' && c <= 'f' ? c-'a'+10 : c >= 'A' && c <= 'F' ? c-'A'+10 : 16;
+            if (digit == 16) return Bytes();
+            key[i/2] = char((u8)key[i/2] | (digit << ((i&1) ? 0 : 4)));
+        }
+        return key;
+    }
+    if (credential.size() < 8 || credential.size() > 63) return Bytes();
+    // Match the SDK's byte-oriented C-string API, including UTF-8 credentials.
+    if (credential.find(char(0)) != Bytes::npos) return Bytes();
+    return pmk(credential, ssid);
 }
 
 Bytes prf(const Bytes &key, const Bytes &label, const Bytes &data, int nbytes)
@@ -80,6 +107,8 @@ void ptk(const Bytes &master, const Bytes &aa, const Bytes &spa, const Bytes &an
 
 Bytes key_mic(const Bytes &kck, const Bytes &frame)
 {
+    if (kck.size() != 16 || frame.size() < (size_t)KEY_HDR)
+        return Bytes();
     Bytes blank = frame;
     for (int i = 0; i < MIC_LEN; i++)
         blank[MIC_OFF + i] = '\0';
@@ -88,6 +117,9 @@ Bytes key_mic(const Bytes &kck, const Bytes &frame)
 
 Bytes aes_key_wrap(const Bytes &kek, const Bytes &plain)
 {
+    if ((kek.size() != 16 && kek.size() != 24 && kek.size() != 32) ||
+        plain.size() < 16 || plain.size() % 8)
+        return Bytes();
     int n = (int)plain.size() / 8;
     u64 a = 0xA6A6A6A6A6A6A6A6ULL;
     std::vector<Bytes> r(n);
@@ -111,7 +143,8 @@ Bytes aes_key_wrap(const Bytes &kek, const Bytes &plain)
 Bytes aes_key_unwrap(const Bytes &kek, const Bytes &wrapped, bool &ok)
 {
     ok = false;
-    if (wrapped.size() % 8 || wrapped.size() < 16)
+    if ((kek.size() != 16 && kek.size() != 24 && kek.size() != 32) ||
+        wrapped.size() % 8 || wrapped.size() < 24)
         return Bytes();
     int n = (int)wrapped.size() / 8 - 1;
     u64 a = rd64be(wrapped.data());
@@ -170,19 +203,26 @@ Bytes build_eapol_key(u16 key_info, u64 replay, const Bytes &nonce_in, const Byt
 EapolKey parse_eapol_key(const Bytes &data)
 {
     EapolKey k;
-    if (data.size() < (size_t)KEY_HDR || (u8)data[1] != EAPOL_TYPE_KEY)
+    if (data.size() < (size_t)KEY_HDR || (u8)data[0] < 1 || (u8)data[0] > 3 ||
+        (u8)data[1] != EAPOL_TYPE_KEY)
         return k;
     if ((u8)data[4] != DESC_TYPE_RSN)
+        return k;
+    const size_t frame_len = 4 + g16be(data, 2);
+    const size_t kd_len = g16be(data, 97);
+    if (frame_len < (size_t)KEY_HDR || frame_len > data.size() ||
+        kd_len != frame_len - KEY_HDR)
         return k;
     k.valid = true;
     k.key_info = (u16)g16be(data, 5);
     k.key_len = (u16)g16be(data, 7);
-    u32 kd_len = g16be(data, 97);
     k.replay = g64be(data, 9);
     k.nonce = bslice(data, 17, 49);
+    k.rsc = bslice(data, 65, 73);
     k.mic = bslice(data, MIC_OFF, MIC_OFF + MIC_LEN);
     k.key_data = bslice(data, KEY_HDR, KEY_HDR + kd_len);
-    k.frame = data;
+    /* Ethernet padding is outside the authenticated EAPOL body. */
+    k.frame = data.substr(0, frame_len);
     k.pairwise = (k.key_info & KI_PAIRWISE) != 0;
     k.has_mic = (k.key_info & KI_MIC) != 0;
     k.ack = (k.key_info & KI_ACK) != 0;
@@ -193,10 +233,12 @@ EapolKey parse_eapol_key(const Bytes &data)
 
 Authenticator::Authenticator(const std::string &passphrase, const std::string &ssid, const Bytes &ap_mac,
                              const Bytes &sta_mac, const Bytes *anonce_in, const Bytes *gtk_in,
-                             void (*log)(void *, const std::string &), void *log_ctx)
-    : done(false), state("INIT"), aa_(ap_mac), spa_(sta_mac), replay_(0), log_(log), log_ctx_(log_ctx)
+                             void (*log)(void *, const std::string &), void *log_ctx, bool group_tkip,u64 group_rsc)
+    : done(false), state("INIT"), aa_(ap_mac), spa_(sta_mac), replay_(0),
+      group_tkip_(group_tkip),group_rsc_(group_rsc),log_(log),log_ctx_(log_ctx)
 {
-    master_ = pmk(Bytes(passphrase), Bytes(ssid));
+    master_ = credential_key(passphrase, ssid);
+    if (master_.empty()) state = "INVALID";
     if (anonce_in)
         anonce = *anonce_in;
     else
@@ -204,11 +246,17 @@ Authenticator::Authenticator(const std::string &passphrase, const std::string &s
     if (gtk_in)
         gtk = *gtk_in;
     else
-        gtk = os_urandom(16);
+        gtk = os_urandom(group_tkip_?32:16);
+    if(anonce.size()!=32 || gtk.size()!=(group_tkip_?32u:16u) || group_rsc_>0xffffffffffffull) {
+        master_.clear();state="INVALID";
+    }
 }
 
 Bytes Authenticator::start()
 {
+    if (master_.empty()) return Bytes();
+    done = false;
+    tk.clear(); kck_.clear(); kek_.clear(); snonce_.clear();
     replay_++;
     state = "M1";
     return build_eapol_key(M1, replay_, anonce);
@@ -220,7 +268,7 @@ Bytes Authenticator::on_message(const Bytes &data, bool &has_reply)
     EapolKey msg = parse_eapol_key(data);
     if (!msg.valid || !msg.pairwise)
         return Bytes();
-    if (state == "M1" && msg.has_mic && !msg.secure) {
+    if (state == "M1" && msg.key_info == M2 && (msg.key_len == 0 || msg.key_len == 16)) {
         if (msg.replay != replay_)
             return Bytes();
         snonce_ = msg.nonce;
@@ -237,11 +285,12 @@ Bytes Authenticator::on_message(const Bytes &data, bool &has_reply)
         this->tk = tk;
         replay_++;
         state = "M3";
-        Bytes wrapped = aes_key_wrap(kek_, pad_key_data(RSN_IE() + gtk_kde(gtk)));
+        Bytes wrapped = aes_key_wrap(kek_, pad_key_data(group_rsn_ie(group_tkip_) + gtk_kde(gtk)));
         has_reply = true;
-        return build_eapol_key(M3, replay_, anonce, wrapped, &kck_);
+        return build_eapol_key(M3, replay_, anonce, wrapped, &kck_,16,p64le(group_rsc_));
     }
-    if (state == "M3" && msg.has_mic && msg.secure) {
+    if (state == "M3" && msg.key_info == M4 && (msg.key_len == 0 || msg.key_len == 16) &&
+        msg.nonce == Bytes(32, char(0)) && msg.key_data.empty()) {
         if (msg.replay != replay_)
             return Bytes();
         if (key_mic(kck_, msg.frame) != msg.mic) {
@@ -299,6 +348,21 @@ int wpa2_selftests()
        "...and so does the second published vector");
     ck(pmk(Bytes("password"), Bytes("IEEE")) != pmk(Bytes("password"), Bytes("OTHER")),
        "the network name is part of the key, so the same passphrase elsewhere differs");
+    const Bytes published_key = H("f42c6fc52df0ebef9ebb4b90b38a5f902e83fe1b135a70e23aed762e9710a12e");
+    ck(credential_key("password", "IEEE") == published_key,
+       "credential parsing preserves the published passphrase derivation");
+    ck(credential_key("p\xc3\xa4ssword", "IEEE") == pmk("p\xc3\xa4ssword", "IEEE"),
+       "SDK-compatible UTF-8 passphrases retain their original bytes");
+    ck(credential_key(hexstr(published_key), "Another SSID") == published_key &&
+       credential_key(upper(hexstr(published_key)), "IEEE") == published_key,
+       "raw PSK accepts either hex case and does not derive the key again");
+    ck(credential_key(Bytes(64, 'g'), "IEEE").empty() &&
+       credential_key(Bytes(7, 'a'), "IEEE").empty() &&
+       credential_key(Bytes(65, 'a'), "IEEE").empty() &&
+       credential_key(Bytes(8, '\0'), "IEEE").empty() &&
+       credential_key("password", Bytes()).empty() &&
+       credential_key("password", Bytes(33, 's')).empty(),
+       "malformed credentials and invalid SSID lengths cannot create a key");
 
     printf("== session keys ==\n");
     Bytes aa = H("020000000001"), spa = H("c8478c000000");
@@ -415,6 +479,25 @@ int wpa2_selftests()
     ck(!hr4 && r4.empty() && auth3.state == "M1" && !auth3.done,
        "a message 2 that does not echo the counter we sent is dropped, even with a valid MIC, "
        "and the handshake stays where it was");
+
+    printf("== authenticator rejects unsupported EAPOL key flags ==\n");
+    for (unsigned bit=0;bit<16;++bit) {
+        Authenticator strict("secret123","BekenSim",aa,spa,&an);
+        StationState station_state;bool reply_ready=false;
+        const Bytes first=strict.start();
+        Bytes second=station("secret123","BekenSim",aa,spa,sn,first,0,station_state);
+        EapolKey m2=parse_eapol_key(second);
+        const Bytes invalid=build_eapol_key(u16(M2^(1u<<bit)),m2.replay,m2.nonce,m2.key_data,&station_state.kck);
+        strict.on_message(invalid,reply_ready);
+        ck(!reply_ready && strict.state=="M1" && strict.tk.empty(),"unsupported M2 flag leaves handshake and key unchanged");
+        const Bytes third=strict.on_message(second,reply_ready);
+        ck(reply_ready && strict.state=="M3","valid M2 still succeeds after rejected flags");
+        EapolKey m3=parse_eapol_key(third);
+        strict.on_message(build_eapol_key(u16(M4^(1u<<bit)),m3.replay,Bytes(),Bytes(),&station_state.kck),reply_ready);
+        ck(!reply_ready && strict.state=="M3" && !strict.done,"unsupported M4 flag cannot open the protected link");
+        strict.on_message(build_eapol_key(M4,m3.replay,Bytes(),Bytes(),&station_state.kck),reply_ready);
+        ck(strict.done,"valid M4 still succeeds after rejected flags");
+    }
 
     printf("== what the access point advertises ==\n");
     ck(hexstr(RSN_IE_BODY()) == std::string("0100000fac04") + "0100000fac04" + "0100000fac02" + "0000",

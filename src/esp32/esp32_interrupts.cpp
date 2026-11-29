@@ -46,6 +46,7 @@ void Esp32Interrupts::attach_cpu(unsigned core,XtensaCpu *cpu) {
 }
 
 void Esp32Interrupts::reset() {
+    observed_ticks_=synchronized_ticks_=0;next_update_ticks_=~u64(0);
     legacy_timers_.reset();
     memset(timers_,0,sizeof(timers_));
     for(unsigned group=0;group<2;++group) {
@@ -140,6 +141,29 @@ void Esp32Interrupts::update_legacy_sources(unsigned events) {
 }
 
 void Esp32Interrupts::advance(u64 now) {
+    observed_ticks_=now;
+    if(now<synchronized_ticks_ || now>=next_update_ticks_)synchronize(now);
+}
+
+void Esp32Interrupts::schedule_update(u64 now) {
+    u64 nearest=~u64(0),delta;
+    for(unsigned index=0;index<2;++index)
+        if(legacy_timers_.next_event_ticks(index,delta) && delta<nearest)nearest=delta;
+    for(unsigned group=0;group<2;++group)for(unsigned index=0;index<3;++index) {
+        const Timer &timer=timers_[group][index];
+        if((timer.config&(ENABLE|ALARM))!=(ENABLE|ALARM))continue;
+        const u64 distance=(index==2 && (timer.config&UP) && timer.alarm<=timer.counter)?0:
+            ((timer.config&UP)?timer.alarm-timer.counter:timer.counter-timer.alarm);
+        const unsigned div=divider(timer.config);
+        if(distance>~u64(0)/div)continue;
+        delta=distance*div;delta=delta>timer.phase?delta-timer.phase:1;
+        if(delta<nearest)nearest=delta;
+    }
+    next_update_ticks_=nearest>~u64(0)-now?~u64(0):now+nearest;
+}
+
+void Esp32Interrupts::synchronize(u64 now) {
+    observed_ticks_=synchronized_ticks_=now;
     update_legacy_sources(legacy_timers_.advance(now));
     for(unsigned group=0;group<2;++group) for(unsigned index=0;index<3;++index) {
         Timer &timer=timers_[group][index];
@@ -165,11 +189,12 @@ void Esp32Interrupts::advance(u64 now) {
         timer.counter+=up?whole:u64(0)-whole;
     }
     update_sources();
+    schedule_update(now);
 }
 
 bool Esp32Interrupts::read(u32 address,u64 now,u32 &value) {
     if(!handles(address)) return false;
-    advance(now);
+    synchronize(now);
     if(legacy_timers_.handles(address-0x3ff47000u))return legacy_timers_.read(address-0x3ff47000u,value);
     unsigned core,source,group;u32 offset;
     if(matrix_address(address,core,source)) { value=matrix_[core][source]; return true; }
@@ -203,7 +228,10 @@ bool Esp32Interrupts::read(u32 address,u64 now,u32 &value) {
 
 bool Esp32Interrupts::write(u32 address,u64 now,u32 value) {
     if(!handles(address)) return false;
-    advance(now);
+    synchronize(now);
+    // Register writes can change counters, dividers, reload and alarm state.
+    // Recalculate once on the next advance, after the write has taken effect.
+    next_update_ticks_=0;
     if(legacy_timers_.handles(address-0x3ff47000u)) {
         const bool result=legacy_timers_.write(address-0x3ff47000u,value);
         update_legacy_sources(0);
@@ -266,10 +294,12 @@ bool Esp32Interrupts::source_can_wake(unsigned source,unsigned core) const {
 
 bool Esp32Interrupts::next_event_ticks(u64 &ticks) const {
     bool found=false;
+    const u64 elapsed=observed_ticks_>=synchronized_ticks_?observed_ticks_-synchronized_ticks_:0;
     for(unsigned index=0;index<2;++index) {
         u64 delta;
-        if(source_can_wake(56+index) && legacy_timers_.next_event_ticks(index,delta) && (!found || delta<ticks)) {
-            ticks=delta;found=true;
+        if(source_can_wake(56+index) && legacy_timers_.next_event_ticks(index,delta)) {
+            delta=delta>elapsed?delta-elapsed:1;
+            if(!found || delta<ticks) {ticks=delta;found=true;}
         }
     }
     for(unsigned group=0;group<2;++group) for(unsigned index=0;index<3;++index) {
@@ -284,30 +314,99 @@ bool Esp32Interrupts::next_event_ticks(u64 &ticks) const {
         if(distance>~u64(0)/div) continue; // distant 64-bit wrap cannot fit our time horizon
         u64 delta=distance*div;
         delta=delta>timer.phase?delta-timer.phase:1;
+        delta=delta>elapsed?delta-elapsed:1;
         if(!found || delta<ticks) { ticks=delta;found=true; }
     }
     return found;
 }
 
 unsigned EspMachine::apb_frequency() const {
-    return chip_==esp::CHIP_ESP32 && cpu_mhz_<80?cpu_mhz_:80;
+    return (chip_==esp::CHIP_ESP32 || chip_==esp::CHIP_ESP32S3) && cpu_mhz_<80?cpu_mhz_:80;
 }
 
 u64 EspMachine::esp32_apb_ticks() const {
     const u64 cycles=cpu_instructions()-clock_origin_instructions_+clock_skipped_cycles_;
     const unsigned apb_mhz=apb_frequency();
-    return apb_origin_ticks_+(delay_us_-apb_origin_delay_us_)*apb_mhz+
-        (cycles/cpu_mhz_)*apb_mhz+(cycles%cpu_mhz_)*apb_mhz/cpu_mhz_;
+    u64 ticks;
+    // Normal 80/160/240 MHz modes have exact integer CPU/APB ratios.
+    // Avoid repeated variable-width divisions in this per-instruction path.
+    if(cpu_mhz_==apb_mhz)ticks=cycles;
+    else if(cpu_mhz_==apb_mhz*2)ticks=cycles/2;
+    else if(cpu_mhz_==apb_mhz*3)ticks=cycles/3;
+    else ticks=(cycles/cpu_mhz_)*apb_mhz+(cycles%cpu_mhz_)*apb_mhz/cpu_mhz_;
+    return apb_origin_ticks_+(delay_us_-apb_origin_delay_us_)*apb_mhz+ticks;
 }
 
 void EspMachine::update_esp32_interrupts() {
-    if(chip_==esp::CHIP_ESP32) interrupts_.advance(esp32_apb_ticks());
+    if(chip_==esp::CHIP_ESP32) {
+        const u64 apb=esp32_apb_ticks();
+        interrupts_.advance(apb);
+        if((bluetooth_event_us_!=~u64(0) || ble_tx_.next_event()!=~u64(0)) &&
+           (elapsed_us()>=bluetooth_event_us_ || ble_tx_.due(elapsed_us())))
+            if(!update_bluetooth())return;
+        if(wifi_tx_.pending() && wifi_tx_.due(elapsed_us()) &&
+           wifi_tx_.advance(registers_,wifi_air_if_ready(),elapsed_us())) {
+            const u32 ena=register_value(0x3ff73c40);
+            interrupts_.set_source(0,(register_value(0x3ff73c48)&(ena|(ena?0x04u:0u)))!=0);
+        }
+        for(unsigned i=0;i<2;++i) {
+            if(i2c_[i].advance_if_due(apb))interrupts_.set_source(49+i,i2c_[i].interrupt());
+            if(spi_[i].advance_if_due(apb)) {
+                interrupts_.set_source(30+i,spi_[i].interrupt());
+                interrupts_.set_source(53+i,spi_[i].dma_interrupt());
+            }
+        }
+        if(ledc_.has_scheduled_event()) {
+            ledc_.advance_if_due(apb,elapsed_us());
+            interrupts_.set_source(43,ledc_.interrupt());
+        }
+        if(gpio_pwm_pins_ && (apb>=gpio_pwm_next_apb_ || elapsed_us()>=gpio_pwm_next_us_))
+            update_gpio_interrupts();
+    }
 }
 
 bool EspMachine::cycles_to_esp32_interrupt(u64 &cycles) const {
-    u64 ticks;
-    if(chip_!=esp::CHIP_ESP32 || !interrupts_.next_event_ticks(ticks)) return false;
-    return cycles_for_apb_ticks(ticks,cycles);
+    if(chip_!=esp::CHIP_ESP32)return false;
+    u64 ticks,candidate;bool found=false;
+    if(interrupts_.next_event_ticks(ticks))found=cycles_for_apb_ticks(ticks,cycles);
+    for(unsigned i=0;i<2;++i) {
+        if(interrupts_.source_can_wake(49+i) && i2c_[i].next_event(esp32_apb_ticks(),ticks) &&
+           cycles_for_apb_ticks(ticks,candidate) && (!found || candidate<cycles)) {
+            cycles=candidate;found=true;
+        }
+        if((interrupts_.source_can_wake(30+i) || interrupts_.source_can_wake(53+i)) &&
+           spi_[i].next_event(esp32_apb_ticks(),ticks) &&
+           cycles_for_apb_ticks(ticks,candidate) && (!found || candidate<cycles)) {
+            cycles=candidate;found=true;
+        }
+    }
+    u64 apb_delta,us_delta;
+    if(interrupts_.source_can_wake(43) && ledc_.next_event(esp32_apb_ticks(),elapsed_us(),apb_delta,us_delta)) {
+        if(apb_delta!=~u64(0) && cycles_for_apb_ticks(apb_delta,candidate) && (!found || candidate<cycles)) {
+            cycles=candidate;found=true;
+        }
+        if(us_delta!=~u64(0) && us_delta<=~u64(0)/cpu_mhz_) {
+            const u64 phase=(cpu_instructions()-clock_origin_instructions_+clock_skipped_cycles_)%cpu_mhz_;
+            candidate=us_delta*cpu_mhz_;candidate=candidate>phase?candidate-phase:1;
+            if(!found || candidate<cycles) {cycles=candidate;found=true;}
+        }
+    }
+    if(gpio_pwm_pins_ && (interrupts_.source_can_wake(22) || interrupts_.source_can_wake(23))) {
+        if(gpio_pwm_next_apb_!=~u64(0)) {
+            const u64 now=esp32_apb_ticks();
+            const u64 delta=gpio_pwm_next_apb_>now?gpio_pwm_next_apb_-now:0;
+            if(cycles_for_apb_ticks(delta,candidate) && (!found || candidate<cycles)) {cycles=candidate;found=true;}
+        }
+        if(gpio_pwm_next_us_!=~u64(0)) {
+            const u64 now=elapsed_us(),delta=gpio_pwm_next_us_>now?gpio_pwm_next_us_-now:0;
+            if(delta<=~u64(0)/cpu_mhz_) {
+                const u64 phase=(cpu_instructions()-clock_origin_instructions_+clock_skipped_cycles_)%cpu_mhz_;
+                candidate=delta*cpu_mhz_;candidate=candidate>phase?candidate-phase:1;
+                if(!found || candidate<cycles) {cycles=candidate;found=true;}
+            }
+        }
+    }
+    return found;
 }
 
 bool EspMachine::cycles_for_apb_ticks(u64 ticks,u64 &cycles) const {

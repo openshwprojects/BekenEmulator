@@ -53,10 +53,35 @@ int esp_rtc_io_tests()
     RTCIO_CHECK(!m.write(0x3ff48424,4,0)); /* input is read-only */
     RTCIO_CHECK(!m.write(0x3ff48494,4,0x00400000)); /* no synthetic touch conversion */
     RTCIO_CHECK(!m.write(0x3ff48450,4,0x80)); /* RTC interrupt routing not yet modeled */
-    RTCIO_CHECK(!m.read(0x3ff48474,4,value,false)); /* reserved word */
+    RTCIO_CHECK(m.read(0x3ff48474,4,value,false) && value==0);
+    /* Digital-only pads use a separate, non-linear hold-bit map. */
+    static const unsigned digital_pins[]={3,1,6,7,8,9,10,11,5,16,17,18,19,21,22,23};
+    for(unsigned i=0;i<sizeof(digital_pins)/sizeof(digital_pins[0]);++i) {
+        const unsigned pin=digital_pins[i],hold=i<13?i:i+1;
+        RTCIO_CHECK(m.write(0x3ff44004,4,1u<<pin) && m.write(0x3ff44020,4,1u<<pin));
+        RTCIO_CHECK(m.write(0x60008474,4,1u<<hold));
+        RTCIO_CHECK(m.write(0x3ff44004,4,0) && m.write(0x3ff44020,4,0));
+        RTCIO_CHECK(m.gpio_state(pin,input,output,enabled) && input && output && enabled);
+        RTCIO_CHECK(m.read(0x3ff48474,4,value,false) && value==(1u<<hold));
+        RTCIO_CHECK(m.write(0x3ff48474,4,1u<<hold)); /* no recapture while held */
+        RTCIO_CHECK(m.gpio_state(pin,input,output,enabled) && input && output && enabled);
+        RTCIO_CHECK(m.write(0x3ff48474,4,0));
+        RTCIO_CHECK(m.gpio_state(pin,input,output,enabled) && !output && !enabled);
+    }
+    /* Pull and open-drain mode are held too; externally driven input remains
+     * observable even while the pad's output configuration is frozen. */
+    RTCIO_CHECK(m.write(0x3ff49088,4,0x100) && m.write(0x3ff4408c,4,4));
+    RTCIO_CHECK(m.write(0x3ff44004,4,2) && m.write(0x3ff44020,4,2));
+    RTCIO_CHECK(m.write(0x3ff48474,4,2));
+    RTCIO_CHECK(m.write(0x3ff49088,4,0) && m.write(0x3ff4408c,4,0));
+    RTCIO_CHECK(m.write(0x3ff44004,4,0));
+    RTCIO_CHECK(m.gpio_state(1,input,output,enabled) && input && output && enabled);
+    RTCIO_CHECK(m.set_gpio_input(1,0) && m.gpio_state(1,input,output,enabled) && !input && output);
+    RTCIO_CHECK(m.set_gpio_input(1,-1));
     /* Digital-domain reset preserves RTCIO configuration. */
     RTCIO_CHECK(m.write(0x3ff48000,4,0x80000000u) && m.step()==XTENSA_OK);
     RTCIO_CHECK(m.read(0x3ff48494,4,value,false) && value==0x4a000000);
+    RTCIO_CHECK(m.gpio_state(1,input,output,enabled) && input && output && enabled);
     /* A hold freezes the electrical pad while its configuration registers
      * remain writable. Releasing both hold sources applies current settings. */
     RTCIO_CHECK(m.write(0x3ff4840c,4,0));
@@ -91,6 +116,8 @@ int esp_rtc_io_tests()
     RTCIO_CHECK(m.step()==XTENSA_OK && m.read(0x3ff48044,4,value,false));
     RTCIO_CHECK(m.step()==XTENSA_OK && m.reset_count()==3);
     RTCIO_CHECK(m.read(0x3ff480c8,4,value,false) && value==0);
+    RTCIO_CHECK(m.read(0x3ff48474,4,value,false) && value==0);
+    RTCIO_CHECK(m.gpio_state(1,input,output,enabled) && !input && !enabled);
     RTCIO_CHECK(m.read(0x3ff48494,4,value,false) && value==0x52000000);
     RTCIO_CHECK(m.write(0x3ff48498,4,0) && m.gpio_state(0,input,output,enabled) && !input && !enabled);
 #undef RTCIO_CHECK

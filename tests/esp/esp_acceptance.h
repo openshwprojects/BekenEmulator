@@ -3,6 +3,56 @@
 
 #include "common.h"
 
+/* Network acceptance starts its stability interval only after the entire
+ * exchange. A banner, association or HTTP error alone cannot satisfy it. */
+class EspNetworkProgress {
+    bool qualified_;
+    u64 instructions_,us_;
+public:
+    EspNetworkProgress():qualified_(false),instructions_(0),us_(0) {}
+    static bool successful_http(const std::string &status) {
+        return status.size()>=12 &&
+            (status.compare(0,9,"HTTP/1.0 ")==0 || status.compare(0,9,"HTTP/1.1 ")==0) &&
+            (status[9]=='2' || status[9]=='3') && status[10]>='0' && status[10]<='9' &&
+            status[11]>='0' && status[11]<='9' && (status.size()==12 || status[12]==' ');
+    }
+    void observe(bool linked,bool address,bool ping,bool http,u64 instructions,u64 us) {
+        if(!linked || !address || !ping || !http || instructions<instructions_ || us<us_) {
+            qualified_=false;instructions_=us_=0;return;
+        }
+        if(!qualified_) {qualified_=true;instructions_=instructions;us_=us;}
+    }
+    bool complete(u64 instructions,u64 us) const {
+        return qualified_ && instructions>=instructions_ && us>=us_ &&
+            instructions-instructions_>=100000 && us-us_>=1000000;
+    }
+};
+
+/* Factory queries are legal only after the firmware asks for its handshake.
+ * Retained UART history across a guest reset cannot unlock a new session. */
+class EspUartProtocol {
+    bool factory_,replied_;
+    unsigned resets_;
+    size_t size_,epoch_,responded_;
+public:
+    enum Action { WAIT, HANDSHAKE, QUERY };
+    explicit EspUartProtocol(bool factory):factory_(factory),replied_(false),resets_(0),
+        size_(0),epoch_(0),responded_(0) {}
+    void observe(const std::string &output,unsigned resets) {
+        if(resets!=resets_ || output.size()<size_) {
+            epoch_=responded_=output.size();replied_=false;resets_=resets;
+        }
+        size_=output.size();
+    }
+    Action next(const std::string &output) {
+        if(!factory_)return output.size()>epoch_?QUERY:WAIT;
+        if(replied_ && output.find("factory mode",epoch_)!=std::string::npos)return QUERY;
+        const size_t prompt=output.find("factory?",responded_);
+        if(prompt==std::string::npos)return WAIT;
+        responded_=prompt+8;replied_=true;return HANDSHAKE;
+    }
+};
+
 /* Observe guest UART output incrementally. A query-based application must
  * answer a fresh query after its first recognizable banner/reply; startup
  * text alone therefore cannot satisfy its runtime acceptance criterion. */
@@ -92,7 +142,8 @@ public:
                 state_=RELEASED;since_=now_us;return RELEASE;
             }
         } else if(now_us-since_>=1000000) {
-            state_=input_ready && relay_enabled && changed_?COMPLETE:FAILED;
+            state_=application && input_ready && relay_enabled && changed_ &&
+                relay_output!=baseline_?COMPLETE:FAILED;
         }
         return NONE;
     }

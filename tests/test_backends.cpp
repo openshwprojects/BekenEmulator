@@ -82,11 +82,15 @@ int backend_tests()
     CHECK(backend_info("ESP32", info));
     CHECK(info.architecture == "Xtensa LX6");
     CHECK(info.gpio_pins == 40 && info.uart_rx_mask == 7);
+    CHECK(backend_info("ESP32-S3", info));
+    CHECK(info.chip == "ESP32-S3" && info.family == "Espressif" && info.architecture == "Xtensa LX7");
+    CHECK(info.gpio_pins == 49 && info.console_uart == 0 && info.uart_rx_mask == 7);
+    CHECK(backend_info("esp32s3", info) && info.chip == "ESP32-S3");
     CHECK(backend_info("BK7231N", info));
     CHECK(info.family == "Beken" && info.architecture == "ARM");
     CHECK(!backend_info("ESP32-C3", info));
     StrList names = backend_chip_names();
-    CHECK(names.size() == chip_names().size() + 2);
+    CHECK(names.size() == chip_names().size() + 3);
     BuildOptions options;
     options.chip = "not-a-chip";
     std::string error;
@@ -112,6 +116,10 @@ int backend_tests()
     backend = build_backend("missing.bin", options, 0, &error);
     CHECK(!backend && contains(error,"--psram-mb"));
     options.psram_mb = 0;
+    options.rom_hle = true;
+    backend = build_backend("missing.bin", options, 0, &error);
+    CHECK(!backend && contains(error, "--rom-hle"));
+    options.rom_hle = false;
     /* Exercise the old ARM constructor through the same front-end factory. */
     options.chip = "BK7231";
     options.only_uart = true;
@@ -138,10 +146,20 @@ int backend_tests()
         backend = build_backend(path, options, 0, &error);
         CHECK(!backend && contains(error, "crystal frequency"));
         options.xtal_mhz = i ? 40 : 24;
+        options.rom_hle = true;
+        backend = build_backend(path, options, 0, &error);
+        CHECK(!backend && contains(error, "--rom-hle"));
+        options.rom_hle = false;
         backend = build_backend(path, options, 0, &error);
         remove_file(path);
         CHECK(backend != 0);
         CHECK(backend->beken() == 0);
+        if (i == 1) {
+            CHECK(backend->set_adc_input(2, 1557, true) && backend->set_adc_input(16, 2048, false));
+            CHECK(!backend->set_adc_input(8, 100, false) && !backend->set_adc_input(0, 5000, false));
+        } else {
+            CHECK(backend->set_adc_input(0, 512, false) && !backend->set_adc_input(1, 512, false));
+        }
         Bytes uart;
         backend->set_uart_sink(capture_uart, &uart);
         CHECK(backend->setup(&error));

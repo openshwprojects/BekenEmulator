@@ -90,10 +90,12 @@ const OptDef OPTION_DEFAULTS[] = {
     {"http_gets", false, false, ""},
     {"mqtt_pubs", false, false, ""},
     {"rom_path", false, false, ""},
+    {"rom_hle", true, false, ""},
     {"xtal_mhz", false, false, ""},
     {"psram_mb", false, false, ""},
 };
 const int N_OPTIONS = sizeof(OPTION_DEFAULTS) / sizeof(OPTION_DEFAULTS[0]);
+typedef char SimUiOptBoundsCheck[N_OPTIONS <= SimUI::MAX_OPTIONS ? 1 : -1];
 
 bool is_text_option(const std::string &name) { return name == "http_gets" || name == "mqtt_pubs"; }
 bool is_unsaved_option(const std::string &name) { return name == "wifi_pass" || name == "net_out"; }
@@ -133,6 +135,7 @@ std::string guess_chip(const std::string &path)
 {
     std::string name = upper(path);
     if (contains(name, "ESP8266")) return "ESP8266";
+    if (contains(name, "ESP32-S3") || contains(name, "ESP32S3")) return "ESP32-S3";
     if (contains(name, "ESP32")) return "ESP32";
     std::string c = periph::chip_from_name(path);
     if (c == "BK7231U" || c == "BK7238" || c == "BK7252N" || c == "BK7252")
@@ -915,10 +918,22 @@ class BackendEmu : public EmuIface {
 public:
     BackendEmu(EmulatorBackend *backend, SimUI *ui) : backend_(backend), ui_(ui) {
         backend_->set_uart_sink(&BackendEmu::uart_sink, this);
+        backend_->set_net_sink(&SimUI::s_net_sink, ui);
+        backend_->set_frame_sink(&SimUI::s_frame_sink, ui);
     }
     ~BackendEmu() { delete backend_; }
+    bool attach_wifi_peer(const PeerArgs &a, std::string &err) {
+        (void)err;
+        backend_->attach_wifi_peer(a.role, a.has_ssid ? a.ssid : std::string(), 1, H("020000000001"),
+                                   a.has_pass ? a.passphrase : std::string(), a.forwards, a.net_out,
+                                   a.has_pcap ? a.pcap : std::string(), a.http_gets, a.mqtt_pubs,
+                                   a.tls_psks, a.tuya_legacy_identity_psk);
+        return true;
+    }
+    void setup() { backend_->setup(); }
     void run() { backend_->run(true); }
     void stop() { backend_->stop(); }
+    void close_network() { backend_->close_network(); }
     void pause(bool value) { backend_->pause(value); }
     bool is_paused() { return backend_->is_paused(); }
     void feed_uart1(const Bytes &bytes) { backend_->feed_uart(backend_->info().console_uart, bytes); }
@@ -932,12 +947,19 @@ public:
         out = EmuView(); out.valid = true;
         out.last_pc = status.pc; out.insn_count = status.instructions;
         for (std::map<int, BackendStatus::Gpio>::const_iterator i = status.gpio.begin(); i != status.gpio.end(); ++i)
-            /* Translate into the existing UI's normalized input/output bits;
+            /* Translate into the existing UI's normalized input/output/pull bits;
              * these values are presentation data, never chip registers. */
             out.gpio_cfg[i->first] = (i->second.enabled ? 4u : 12u)
-                | (i->second.input ? 1u : 0u) | (i->second.output ? 2u : 0u);
+                | (i->second.input ? 1u : 0u) | (i->second.output ? 2u : 0u)
+                | (i->second.pullup ? 48u : 0u);
         return true;
     }
+    u64 reset_count() { return backend_->status().reset_count; }
+    bool forward_listening() { return backend_->forward_listening(); }
+    std::string pwm_summary() { return backend_->status().pwm_summary; }
+    bool has_adc_input() { return true; }
+    void set_adc_input(int ch, int val) { backend_->set_adc_input(ch, val, false); }
+    void set_adc_voltage(int ch, int mv) { backend_->set_adc_input(ch, mv, true); }
     bool run_error(std::string &out) {
         BackendStatus status = backend_->status();
         out = status.diagnostic; return status.faulted;

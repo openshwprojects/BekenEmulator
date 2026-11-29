@@ -125,6 +125,7 @@ bool tuya_extract_real(const std::string &path, TuyaCfg &out, std::string &err);
 struct RunCfg {
     std::string chip, key, rom_path;
     unsigned xtal_mhz, psram_mb;
+    bool rom_hle;
     bool boot, xvr_selfclear, blecore, tuyamcu;
     std::string tuyamcu_pid; /* "" == None */
     bool tuyamcu_raw;
@@ -150,8 +151,9 @@ struct RunCfg {
     double meter_v, meter_a, meter_w;
     int cf_pin, cf1_pin, sel_pin, sel_lv;
     std::map<int, int> adc_inputs;
+    std::map<int, int> adc_voltage_inputs;
     RunCfg()
-        : xtal_mhz(0), psram_mb(0), boot(false), xvr_selfclear(false), blecore(false), tuyamcu(false), tuyamcu_raw(false),
+        : xtal_mhz(0), psram_mb(0), rom_hle(false), boot(false), xvr_selfclear(false), blecore(false), tuyamcu(false), tuyamcu_raw(false),
           wifi(false), net_out(false), has_ssid(false), has_pass(false), has_pcap(false),
           tuya_legacy_identity_psk(false), has_uart1_rx(false), has_meter(false), meter_v(0),
           meter_a(0), meter_w(0), cf_pin(-1), cf1_pin(-1), sel_pin(-1), sel_lv(1) {}
@@ -215,6 +217,8 @@ public:
     virtual int gpio_slot(int pin) { return periph::gpio_slot(pin, gpio_pins()); }
     virtual bool has_adc_input() { return false; }
     virtual void set_adc_input(int ch, int val) { (void)ch; (void)val; }
+    virtual void set_adc_voltage(int ch, int mv) { (void)ch; (void)mv; }
+    virtual std::string pwm_summary() { return ""; }
 };
 
 /* The real BekenEmulator behind EmuIface. */
@@ -384,6 +388,7 @@ public:
     std::map<int, int> gpio_pressed;
     int gpio_selected; /* -1 None */
     std::map<int, int> adc_overrides;
+    std::map<int, int> adc_voltage_overrides;
     TuyaCfg run_tuya_config;
     std::string run_image; /* "" None */
     bool tuya_key_valid;
@@ -407,8 +412,9 @@ public:
     std::string last_message; /* the last dialog shown (for the self-test) */
 
     /* --- variables --- */
+    static const int MAX_OPTIONS = 24;
     Var var_image, var_chip, var_key, var_summary, var_state;
-    Var opt[17];               /* indexed like OPTION_DEFAULTS */
+    Var opt[MAX_OPTIONS];      /* indexed like OPTION_DEFAULTS */
     Var *optv(const std::string &name);
     Var var_hex, var_hide_tick, var_net_ip_only, var_all_pins;
     Var var_pwm, var_adc, var_adc_ch, var_adc_val, var_meter, var_meter_v, var_meter_a, var_meter_w, var_led, var_camera, var_sleep;
@@ -483,6 +489,7 @@ public:
     bool refresh_tuya_config(bool force, const std::string &path_in = std::string(), bool have_path = false);
     void options_changed();
     void chip_changed();
+    void populate_adc_channels(const std::string &chip);
     std::string summary_text();
     bool collect_cfg(RunCfg &cfg, std::string &err);
     void browse_pcap();

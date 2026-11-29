@@ -13,11 +13,17 @@ bool debug_registers() {
     CHECK(m.external_read(0x102010,v) && v==0xc0000c00);
     CHECK(m.external_write(0x102010,0x400) && m.external_read(0x102010,v) && v==0xc0000800);
     CHECK(m.external_read(0x103028,v) && v==0);
-    CHECK(!m.external_read(0x10200d,v) && !m.external_read(0x00102004,v));
+    CHECK(m.external_read(0x100000,v) && v==0x12000000u);
+    CHECK(m.external_write(0x100014,0x00001200u) && m.external_read(0x100014,v) && v==0x00001200u);
+    CHECK(m.external_write(0x100018,0x80004000u) && m.external_read(0x100018,v) && v==0x80004000u);
+    CHECK(m.external_write(0x101000,1u) && m.external_read(0x101000,v) && v==1u);
+    CHECK(m.external_write(0x101080,42u) && m.external_read(0x101080,v) && v==42u);
+    CHECK(!m.external_read(0x10200d,v) && !m.external_read(0x00102004,v) && !m.external_write(0x100015,0));
     CHECK(!m.external_write(0x10200c,2)); // debug instruction execution is unsupported, explicitstop
     CHECK(!m.read(0x102014,4,v,false)); // ERI neveraliasesnormaldata memory
     m.cpu().set_processor_id(0xabab);
     CHECK(m.external_read(0x102014,v) && v==0); // percoreexternaldebugstate
+    CHECK(m.external_read(0x100014,v) && v==0); // per-core TRAX scratch isolation
     EspMachine n(esp::CHIP_ESP8266);
     CHECK(!n.external_read(0x10200c,v));
     return true;

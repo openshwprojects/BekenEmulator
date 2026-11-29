@@ -10,6 +10,12 @@ public:
         return address!=fail_write && EspMachine::write(address,size,value);
     }
 };
+class CountingAir:public Esp8266WifiDma::Air {
+public:
+    unsigned calls;
+    CountingAir():calls(0){}
+    bool transmit(const Esp8266WifiDma::Frame &){++calls;return true;}
+};
 }
 
 int esp_wifi_tests()
@@ -88,6 +94,111 @@ int esp_wifi_tests()
     EspMachine esp32(esp::CHIP_ESP32);
     CHECK(!esp32.set_wifi_air(0));
     CHECK(esp32.receive_wifi(frame,info,&error)==Esp8266WifiDma::RX_INVALID && !error.empty());
+    /* Exercise the ESP32 machine adapter through both peripheral aliases,
+     * not just the isolated DMA helper. */
+    layout.chip=esp::CHIP_ESP32;layout.images[0].chip=layout.chip;
+    layout.images[0].entry_point=0x40080000;layout.images[0].segments[0].address=0x40080000;
+    CHECK(esp32.load(Bytes(0x400000,(char)0xff),layout,false));
+    CHECK(esp32.set_wifi_air(0));
+    EspMachine::WifiRadioState radio;
+    CHECK(esp32.wifi_radio_state(radio) && !radio.tx_ready() && radio.channel==0);
+    /* RFSDM divider48.4 at40MHz XTAL selects2412MHz/channel1. */
+    CHECK(esp32.write(0x3ff4e000,4,0x01300363));
+    CHECK(esp32.write(0x3ff4e000,4,0x01660463));
+    CHECK(esp32.write(0x3ff4e000,4,0x01660563));
+    CHECK(esp32.wifi_radio_state(radio) && radio.tx_ready() && radio.channel==1);
+    CHECK(esp32.receive_wifi(frame,info,&error)==Esp8266WifiDma::RX_DISABLED);
+    CHECK(esp32.write(0x3ff5c030,4,0x10));
+    CHECK(esp32.write(0x3ffb0000,4,0x80000100u));
+    CHECK(esp32.write(0x3ffb0004,4,0x3ffb1000u));
+    CHECK(esp32.write(0x3ffb0008,4,0x3ffb0010u));
+    CHECK(esp32.write(0x3ffb0010,4,0x80000100u));
+    CHECK(esp32.write(0x3ffb0014,4,0x3ffb1100u));
+    CHECK(esp32.write(0x3ffb0018,4,0));
+    CHECK(esp32.write(0x60033088,4,0x3ffb0000u));
+    CHECK(esp32.write(0x60033084,4,0x80000000u));
+    CHECK(esp32.wifi_radio_state(radio) && radio.rx_ready());
+    info.channel=6;
+    CHECK(esp32.receive_wifi(frame,info,&error)==Esp8266WifiDma::RX_FILTERED);
+    CHECK(esp32.wifi_receptions()==0);
+    info.channel=1;
+    CHECK(esp32.receive_wifi(frame,info,&error)==Esp8266WifiDma::RX_ACCEPTED);
+    CHECK(esp32.wifi_receptions()==1);
+    CHECK(esp32.read(0x3ff73090,4,value,false) && value==0x3ffb0000u);
+    CHECK(esp32.read(0x60033c48,4,value,false) && value==4);
+    CHECK(esp32.write(0x60033c4c,4,4));
+    CHECK(esp32.read(0x3ff73c48,4,value,false) && value==0);
+    CHECK(esp32.read(0x3ffb101c,4,value,false) && value==0x80);
+    CHECK(esp32.write(0x3ffb0000,4,0xc001c000u)); // 24-byte MAC + 4-byte FCS reservation
+    for(unsigned i=0;i<frame.size();++i)CHECK(esp32.write(0x3ffb1000+i,1,u8(frame[i])));
+    CHECK(esp32.write(0x3ff74258,4,28|(11u<<12)));
+    esp32.cpu().set_special(XT_SR_PS,0);
+    esp32.cpu().set_special(XT_SR_VECBASE,0x40080000);
+    esp32.cpu().set_special(XT_SR_INTENABLE,8);
+    CHECK(esp32.write(0x3ff00104,4,3)); // Wi-Fi source0 -> CPU IRQ3
+    CHECK(esp32.write(0x3ff73c40,4,0x80));
+    CHECK(esp32.write(0x60033d20,4,0xc00b0000u));
+    CHECK(esp32.wifi_transmissions()==0);
+    CHECK(!esp32.write(0x60033d20,4,0xc00b0010u)); // occupied queue cannot be replaced
+    CHECK(esp32.read(0x3ff73d20,4,value,false) && value==0xc00b0000u);
+    CHECK(esp32.write(0x3ff73cb8,4,0)); // BUSY is hardware-owned
+    CHECK(esp32.read(0x3ff73cb8,4,value,false) && (value&0x2000));
+    CHECK(!(esp32.cpu().special(XT_SR_INTERRUPT)&8));
+    CHECK(esp32.step()==XTENSA_OK && !esp32.cpu().waiting());
+    CHECK(esp32.elapsed_us()==70 && (esp32.cpu().special(XT_SR_INTERRUPT)&8));
+    CHECK(esp32.wifi_transmissions()==1);
+    CHECK(esp32.read(0x3ff74270,4,value,false) && value==0); // broadcast succeeds without ACK
+    CHECK(!esp32.write(0x3ff73d20,4,0xc0000000u)); // descriptor outside SRAM
+    CHECK(esp32.read(0x3ff73d20,4,value,false) && value==0x800b0000u);
+    CHECK(esp32.write(0x60033cb8,4,0x2000));
+    CHECK(esp32.read(0x3ff73cb8,4,value,false) && !(value&0x2000));
+    CHECK(esp32.write(0x3ffb0000,4,0xc001c000u));
+    CHECK(esp32.write(0x3ffb1004,1,2)); // unicast receiver, no peer to acknowledge
+    CHECK(esp32.write(0x3ff73c4c,4,0x80));
+    CHECK(!(esp32.cpu().special(XT_SR_INTERRUPT)&8));
+    esp32.cpu().set_pc(0x40080000);esp32.cpu().set_special(XT_SR_PS,0);
+    CHECK(esp32.write(0x3ff73d20,4,0xc00b0000u));
+    CHECK(esp32.wifi_transmissions()==1);
+    CHECK(esp32.step()==XTENSA_OK && !esp32.cpu().waiting());
+    CHECK(esp32.elapsed_us()==200 && (esp32.cpu().special(XT_SR_INTERRUPT)&8));
+    CHECK(esp32.wifi_transmissions()==2);
+    CHECK(esp32.read(0x60034270,4,value,false) && value==0x5000u); // genuine ACK timeout
+    /* Channel11 has a different real divider; reset/hold stops reception. */
+    CHECK(esp32.write(0x3ff4e000,4,0x01320363));
+    CHECK(esp32.write(0x3ff4e000,4,0x01110463));
+    CHECK(esp32.write(0x3ff4e000,4,0x01110563));
+    CHECK(esp32.wifi_radio_state(radio) && radio.channel==11 && radio.rx_ready());
+    /* HT40 center channel3 carries legacy frames on selected primary1/5. */
+    CHECK(esp32.write(0x3ff4e000,4,0x01300363));
+    CHECK(esp32.write(0x3ff4e000,4,0x01bb0463));
+    CHECK(esp32.write(0x3ff4e000,4,0x01bb0563));
+    CHECK(esp32.write(0x3ff00024,4,4));
+    CHECK(esp32.write(0x6001d000,4,0));
+    CHECK(esp32.write(0x6001cc0c,4,0));
+    CHECK(esp32.wifi_radio_state(radio) && radio.channel==1 && radio.frequency_khz==2422000 && radio.rx_ready());
+    CHECK(esp32.write(0x3ff5cc0c,4,1));
+    CHECK(esp32.wifi_radio_state(radio) && radio.channel==5 && radio.frequency_khz==2422000);
+    CHECK(esp32.write(0x3ff5d000,4,64));
+    CHECK(esp32.wifi_radio_state(radio) && radio.channel==3); /* explicit center mode */
+    CHECK(esp32.write(0x3ff00024,4,0));
+    CHECK(esp32.wifi_radio_state(radio) && radio.channel==3);
+    CountingAir air;
+    CHECK(esp32.set_wifi_air(&air));
+    CHECK(esp32.write(0x3ff73c4c,4,0x80));
+    CHECK(esp32.write(0x3ff73d20,4,0xc00b0000u));
+    CHECK(esp32.write(0x3ff000d0,4,1)); // baseband is reset before the frame reaches air
+    esp32.cpu().set_pc(0x40080000);esp32.cpu().set_special(XT_SR_PS,0);
+    CHECK(esp32.step()==XTENSA_OK && esp32.elapsed_us()==330);
+    CHECK(air.calls==0 && esp32.wifi_transmissions()==3);
+    CHECK(esp32.read(0x3ff74270,4,value,false) && value==0x5000); // cannot receive peer ACK
+    CHECK(esp32.write(0x3ff73d20,4,0xc00b0000u));
+    CHECK(esp32.write(0x3ff000d0,4,4)); // MAC reset cancels pending DMA and its IRQ
+    esp32.cpu().set_pc(0x40080000);esp32.cpu().set_special(XT_SR_PS,0);
+    CHECK(esp32.step()==XTENSA_WAIT && esp32.elapsed_us()==330);
+    CHECK(air.calls==0 && esp32.wifi_transmissions()==3);
+    CHECK(esp32.set_wifi_air(0));
+    CHECK(esp32.write(0x3ff4e000,4,0x01070063));
+    CHECK(esp32.wifi_radio_state(radio) && !radio.rx_ready());
 #undef CHECK
     return checks;
 }

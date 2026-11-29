@@ -97,6 +97,77 @@ int esp_acceptance_tests()
     CHECK(reset.observe(true,true,true,true,500000,1)==EspButtonAcceptance::PRESS);
     CHECK(reset.observe(true,false,true,true,10,1)==EspButtonAcceptance::RELEASE);
     CHECK(!reset.complete()); /* clock rollback cannot become a long press */
+
+    /* A transient startup/glitch pulse must not pass as a latched relay
+     * response, nor may firmware lose its application milestone mid-press. */
+    EspButtonAcceptance transient;
+    transient.observe(true,true,true,false,0,0);
+    CHECK(transient.observe(true,true,true,false,200000,0)==EspButtonAcceptance::PRESS);
+    transient.observe(true,false,true,true,300000,0);
+    CHECK(transient.observe(true,false,true,false,400000,0)==EspButtonAcceptance::RELEASE);
+    transient.observe(true,true,true,false,1400000,0);
+    CHECK(transient.failed() && !transient.complete());
+    EspButtonAcceptance application_lost;
+    application_lost.observe(true,true,true,false,0,0);
+    application_lost.observe(true,true,true,false,200000,0);
+    application_lost.observe(true,false,true,true,400000,0);
+    application_lost.observe(false,true,true,true,1400000,0);
+    CHECK(application_lost.failed() && !application_lost.complete());
+
+    EspUartProtocol factory(true);
+    output="2nd stage bootloader";factory.observe(output,0);
+    CHECK(factory.next(output)==EspUartProtocol::WAIT);
+    output+="factory?";factory.observe(output,0);
+    CHECK(factory.next(output)==EspUartProtocol::HANDSHAKE);
+    CHECK(factory.next(output)==EspUartProtocol::WAIT);
+    output+="factory?";factory.observe(output,0);
+    CHECK(factory.next(output)==EspUartProtocol::HANDSHAKE); // retry a new prompt only
+    output+="factory mode";factory.observe(output,0);
+    CHECK(factory.next(output)==EspUartProtocol::QUERY);
+    factory.observe(output,1);
+    CHECK(factory.next(output)==EspUartProtocol::WAIT); // retained old factory mode
+    output+="boot";factory.observe(output,1);
+    CHECK(factory.next(output)==EspUartProtocol::WAIT);
+    output+="factory?";factory.observe(output,1);
+    CHECK(factory.next(output)==EspUartProtocol::HANDSHAKE);
+    CHECK(factory.next(output)==EspUartProtocol::WAIT);
+    output+="factory mode";factory.observe(output,1);
+    CHECK(factory.next(output)==EspUartProtocol::QUERY);
+    output.clear();factory.observe(output,1);
+    CHECK(factory.next(output)==EspUartProtocol::WAIT);
+    output="factory?";factory.observe(output,1);
+    CHECK(factory.next(output)==EspUartProtocol::HANDSHAKE);
+    EspUartProtocol ordinary(false);output.clear();ordinary.observe(output,0);
+    CHECK(ordinary.next(output)==EspUartProtocol::WAIT);
+    output="ready";ordinary.observe(output,0);
+    CHECK(ordinary.next(output)==EspUartProtocol::QUERY);
+    CHECK(EspNetworkProgress::successful_http("HTTP/1.1 200 OK"));
+    CHECK(EspNetworkProgress::successful_http("HTTP/1.0 302 Found"));
+    CHECK(!EspNetworkProgress::successful_http("HTTP/1.1 404 Not Found"));
+    CHECK(!EspNetworkProgress::successful_http("HTTP/1.1 500 Error"));
+    CHECK(!EspNetworkProgress::successful_http("HTTP/1.1 2000"));
+    CHECK(!EspNetworkProgress::successful_http("HTTP/1.1 2x0 OK"));
+    CHECK(!EspNetworkProgress::successful_http("HTTP/1.1 20"));
+    CHECK(!EspNetworkProgress::successful_http("200 OK"));
+    EspNetworkProgress network;
+    network.observe(true,true,true,false,10,20);
+    CHECK(!network.complete(1000010,1000020));
+    network.observe(false,true,true,true,10,20);
+    CHECK(!network.complete(1000010,1000020));
+    network.observe(true,false,true,true,10,20);
+    CHECK(!network.complete(1000010,1000020));
+    network.observe(true,true,false,true,10,20);
+    CHECK(!network.complete(1000010,1000020));
+    network.observe(true,true,true,true,10,20);
+    CHECK(!network.complete(100009,1000020));
+    CHECK(!network.complete(100010,1000019));
+    CHECK(network.complete(100010,1000020));
+    network.observe(false,true,true,true,100011,1000021);
+    CHECK(!network.complete(200011,2000021));
+    network.observe(true,true,true,true,100012,1000022);
+    CHECK(!network.complete(200011,2000021));
+    network.observe(true,true,true,true,5,6);
+    CHECK(!network.complete(200012,2000022));
 #undef CHECK
     return checks;
 }

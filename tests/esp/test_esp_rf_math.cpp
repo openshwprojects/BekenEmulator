@@ -6,6 +6,11 @@ int esp_rf_math_tests()
     int checks=0;u32 khz=0;unsigned code=0;
 #define RF_CHECK(x) do{++checks;if(!(x)){printf("[FAIL] RF math line %d: %s\n",__LINE__,#x);return -1;}}while(0)
     using namespace esp_rf_math;
+    RF_CHECK(wifi_channel(0)==0 && wifi_channel(2400000)==0);
+    RF_CHECK(wifi_channel(2412000)==1 && wifi_channel(2437000)==6 && wifi_channel(2462000)==11);
+    RF_CHECK(wifi_channel(2484000)==14 && wifi_channel(2477000)==0);
+    RF_CHECK(wifi_channel(2411500)==1 && wifi_channel(2412500)==1);
+    RF_CHECK(wifi_channel(2411499)==0 && wifi_channel(2412501)==0);
     /* N = RF/(XTAL*3/4)-32, with a 16-bit fraction. */
     RF_CHECK(pll_frequency_khz(48,0,0,40000,khz) && khz==2400000);
     RF_CHECK(pll_frequency_khz(49,0x80,0,40000,khz) && khz==2445000);

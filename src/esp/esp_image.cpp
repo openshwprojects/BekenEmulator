@@ -29,17 +29,27 @@ bool within(u32 address, size_t length, u32 start, u32 end)
 bool mapped_address(Chip chip, u32 address)
 {
     if (chip == CHIP_ESP8266) return address >= 0x40200000 && address < 0x40300000;
+    if (chip == CHIP_ESP32S3)
+        return (address >= 0x3c000000 && address < 0x3e000000) ||
+               (address >= 0x42000000 && address < 0x44000000);
     return (address >= 0x3f400000 && address < 0x3f800000) ||
            (address >= 0x400d0000 && address < 0x40400000);
 }
 
 bool valid_segment(Chip chip, u32 address, size_t length)
 {
-    if (address == 0) return chip == CHIP_ESP32; /* MMU alignment padding */
+    if (address == 0) return chip == CHIP_ESP32 || chip == CHIP_ESP32S3; /* MMU alignment padding */
     if (chip == CHIP_ESP8266)
         return within(address, length, 0x3ffe0000, 0x40000000) ||
                within(address, length, 0x40100000, 0x40110000) ||
                within(address, length, 0x40200000, 0x40300000);
+    if (chip == CHIP_ESP32S3)
+        return within(address, length, 0x3c000000, 0x3e000000) ||
+               within(address, length, 0x3fc88000, 0x3fd00000) ||
+               within(address, length, 0x40370000, 0x403e0000) ||
+               within(address, length, 0x42000000, 0x44000000) ||
+               within(address, length, 0x50000000, 0x50002000) ||
+               within(address, length, 0x600fe000, 0x60100000);
     return within(address, length, 0x3f400000, 0x40000000) ||
            within(address, length, 0x40000000, 0x40400000) ||
            within(address, length, 0x50000000, 0x50002000);
@@ -56,6 +66,7 @@ Chip detect_chip(const Bytes &data, size_t offset)
     if (fits(data, offset, 16)) {
         u32 first_address = rd32le(data.data() + offset + 8);
         if (valid_segment(CHIP_ESP8266, first_address, 0)) return CHIP_ESP8266;
+        if (rd16le(data.data() + offset + 12) == 9) return CHIP_ESP32S3;
     }
     return CHIP_ESP32;
 }
@@ -70,6 +81,20 @@ u32 esp8266_crc(const Bytes &data, size_t start, size_t length)
     }
     crc ^= 0xffffffff;
     return (crc & 0x80000000) ? (crc ^ 0xffffffff) : crc + 1;
+}
+
+u32 arduino_crc(const Bytes &data, size_t length)
+{
+    /* Arduino ESP8266 tools/elf2bin.py add_crc(): CRC-32/MPEG-2 covers
+     * eboot and the app, with the length/CRC words treated as zero. */
+    u32 crc = 0xffffffff;
+    for (size_t n = 0; n < length; ++n) {
+        const u8 byte = n >= 0x1010 && n < 0x1018 ? 0 : bat(data, n);
+        crc ^= u32(byte) << 24;
+        for (int bit = 0; bit < 8; ++bit)
+            crc = (crc << 1) ^ ((crc & 0x80000000) ? 0x04c11db7 : 0);
+    }
+    return crc;
 }
 
 bool load_segment(const Bytes &data, size_t &cursor, Image &im, u8 *checksum,
@@ -148,6 +173,7 @@ const char *chip_name(Chip chip)
     switch (chip) {
     case CHIP_ESP8266: return "ESP8266";
     case CHIP_ESP32: return "ESP32";
+    case CHIP_ESP32S3: return "ESP32-S3";
     default: return "unknown";
     }
 }
@@ -160,18 +186,23 @@ bool parse_image(const Bytes &data, size_t offset, Chip expected, Image &out, st
     Image im;
     im.chip = detect_chip(data, offset);
     if (im.chip == CHIP_UNKNOWN) return fail(err, "invalid ESP image magic");
-    if (expected != CHIP_UNKNOWN && expected != im.chip)
+    if (expected != CHIP_UNKNOWN && expected != im.chip) {
+        if ((im.chip == CHIP_ESP32 || im.chip == CHIP_ESP32S3) && fits(data, offset, 14))
+            return fail(err, strf("ESP image architecture does not match selected chip (chip ID %u)",
+                                  (unsigned)rd16le(data.data() + offset + 12)));
         return fail(err, "ESP image architecture does not match selected chip");
+    }
     im.file_offset = offset;
     im.version = bat(data, offset) == 0xea ? 2 : 1;
     im.entry_point = rd32le(data.data() + offset + 4);
     unsigned count = bat(data, offset + 1);
     size_t cursor = offset + 8;
-    if (im.chip == CHIP_ESP32) {
+    if (im.chip == CHIP_ESP32 || im.chip == CHIP_ESP32S3) {
         if (!fits(data, offset, 24)) return fail(err, "truncated ESP32 extended header");
         unsigned chip_id = rd16le(data.data() + offset + 12);
-        if (chip_id != 0)
-            return fail(err, strf("unsupported ESP32-family chip ID %u (classic ESP32 requires ID 0)", chip_id));
+        unsigned expected_id = im.chip == CHIP_ESP32S3 ? 9u : 0u;
+        if (chip_id != expected_id)
+            return fail(err, strf("unsupported ESP32-family chip ID %u", chip_id));
         unsigned hashed = bat(data, offset + 23);
         if (hashed > 1) return fail(err, "invalid ESP32 hash-appended flag");
         im.hash_appended = hashed != 0;
@@ -188,11 +219,19 @@ bool parse_image(const Bytes &data, size_t offset, Chip expected, Image &out, st
     }
     if (!count || count > 16 || count + im.segments.size() > 16)
         return fail(err, "invalid ESP image segment count");
-    bool entry_ok = im.chip == CHIP_ESP8266 ?
-        ((im.entry_point >= 0x40100000 && im.entry_point < 0x40110000) ||
-         (im.entry_point >= 0x40200000 && im.entry_point < 0x40300000)) :
-        ((im.entry_point >= 0x40000000 && im.entry_point < 0x40400000) ||
-         (im.entry_point >= 0x50000000 && im.entry_point < 0x50002000));
+    bool entry_ok = false;
+    if (im.chip == CHIP_ESP8266) {
+        entry_ok = (im.entry_point >= 0x40100000 && im.entry_point < 0x40110000) ||
+                   (im.entry_point >= 0x40200000 && im.entry_point < 0x40300000);
+    } else if (im.chip == CHIP_ESP32S3) {
+        entry_ok = (im.entry_point >= 0x40370000 && im.entry_point < 0x403e0000) ||
+                   (im.entry_point >= 0x42000000 && im.entry_point < 0x44000000) ||
+                   (im.entry_point >= 0x50000000 && im.entry_point < 0x50002000) ||
+                   (im.entry_point >= 0x600fe000 && im.entry_point < 0x60100000);
+    } else {
+        entry_ok = (im.entry_point >= 0x40000000 && im.entry_point < 0x40400000) ||
+                   (im.entry_point >= 0x50000000 && im.entry_point < 0x50002000);
+    }
     if (!entry_ok) return fail(err, "ESP entry point is outside executable chip memory");
     u8 checksum = 0xef;
     for (unsigned n = 0; n < count; ++n)
@@ -200,6 +239,22 @@ bool parse_image(const Bytes &data, size_t offset, Chip expected, Image &out, st
     size_t padding = 15 - ((cursor - offset) % 16);
     if (!fits(data, cursor, padding + 1)) return fail(err, "truncated ESP checksum footer");
     cursor += padding;
+    /* Official Arduino elf2bin writes five app sections after eboot at
+     * 0x1000, with the first IROM bytes reserved for whole-image integrity.
+     * It fills those words AFTER calculating the E9 XOR checksum. Recognize
+     * this layout before checking XOR, and require both integrity checks;
+     * an accidental XOR match must not hide an invalid embedded CRC. */
+    if (im.chip == CHIP_ESP8266 && im.version == 1 && offset == 0x1000 &&
+        count == 5 && im.segments[0].address == 0x40201010 &&
+        im.segments[0].file_offset == 0x1010 && im.segments[0].data.size() >= 8 &&
+        bat(data, 0) == 0xe9 && bat(data, 1) == 2) {
+        if (rd32le(data.data() + 0x1010) != cursor + 1)
+            return fail(err, "Arduino ESP8266 embedded image length mismatch");
+        if (rd32le(data.data() + 0x1014) != arduino_crc(data, cursor + 1))
+            return fail(err, "Arduino ESP8266 embedded CRC mismatch");
+        for (size_t n = 0x1010; n < 0x1018; ++n) checksum ^= bat(data, n);
+        im.crc_valid = true;
+    }
     if (bat(data, cursor) != checksum) return fail(err, "ESP image checksum mismatch");
     im.checksum_valid = true;
     ++cursor;
@@ -248,7 +303,7 @@ bool parse_flash(const Bytes &data, Chip expected, FlashImage &out, std::string 
         offset = (image_end - 1) & ~(size_t)0xfff;
     }
     if (flash.images.empty()) return fail(err, first_error.empty() ? "no supported ESP image found" : first_error);
-    if (flash.chip == CHIP_ESP32) {
+    if (flash.chip == CHIP_ESP32 || flash.chip == CHIP_ESP32S3) {
         /* CONFIG_PARTITION_TABLE_OFFSET can move the default 0x8000 table.
          * Tables occur outside validated images and before application data. */
         for (size_t offset = 0x8000; fits(data, offset, 32) && offset < 0x100000; offset += 0x1000) {
@@ -263,7 +318,7 @@ bool parse_flash(const Bytes &data, Chip expected, FlashImage &out, std::string 
             flash.partition_table_offset = offset;
             break;
         }
-        flash.boot_index = image_at(flash, 0x1000);
+        flash.boot_index = image_at(flash, flash.chip == CHIP_ESP32S3 ? 0 : 0x1000);
         int ota = -1;
         for (size_t p = 0; p < flash.partitions.size(); ++p) {
             const Partition &part = flash.partitions[p];

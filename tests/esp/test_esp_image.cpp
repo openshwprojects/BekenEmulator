@@ -181,10 +181,57 @@ static bool test_flash_layout()
     return true;
 }
 
+static bool test_arduino_integrity()
+{
+    Bytes raw = fixture8266(false); raw.resize(0x1000, char(0xaa));
+    Bytes app = header(0xe9, 5, 0x40100000); u8 sum = 0xef;
+    segment(app, 0x40201010, Bytes(8, '\0') + "IROM", sum);
+    segment(app, 0x40100000, Bytes("\x36\x41\0\x08", 4), sum);
+    segment(app, 0x40100004, Bytes(), sum);
+    segment(app, 0x3ffe8000, "DATA", sum);
+    segment(app, 0x3ffe8004, "RODT", sum); footer(app, sum); raw += app;
+    /* Independently generated with the installed Arduino 3.1.2 elf2bin.py
+     * crc8266(), covering this exact eboot/app fixture with zero CRC words. */
+    ESP_CHECK(raw.size() == 0x1050 && bat(raw, raw.size()-1) == 0x94);
+    wr32le(&raw[0x1010], 0x1050); wr32le(&raw[0x1014], 0x3e441956);
+    esp::Image image; esp::FlashImage flash; std::string error;
+    ESP_CHECK(esp::parse_image(raw, 0x1000, esp::CHIP_ESP8266, image, &error));
+    ESP_CHECK(image.checksum_valid && image.crc_valid && !image.crc_appended);
+    ESP_CHECK(image.image_size == 0x50 && image.segments.size() == 5);
+    ESP_CHECK(rd32le(image.segments[0].data.data()) == 0x1050);
+    ESP_CHECK(esp::parse_flash(raw, esp::CHIP_UNKNOWN, flash, &error));
+    ESP_CHECK(flash.boot_index == 0 && flash.app_index == 1 && flash.images.size() == 2);
+    ESP_CHECK(esp::parse_flash(raw + Bytes(0x1000, char(0xff)), esp::CHIP_UNKNOWN, flash, &error));
+    // CRC covers boot code, inter-image padding, all app sections and footer.
+    const size_t corrupt[] = { 16, 0x800, 0x1010, 0x1014, 0x1018, 0x1020,
+                               0x1028, 0x1038, 0x1044, 0x104e, 0x104f };
+    for (size_t n = 0; n < sizeof(corrupt)/sizeof(corrupt[0]); ++n) {
+        Bytes invalid = raw; invalid[corrupt[n]] ^= 1;
+        ESP_CHECK(!esp::parse_image(invalid, 0x1000, esp::CHIP_ESP8266, image, &error));
+        ESP_CHECK(image.segments.empty() && !error.empty());
+    }
+    Bytes invalid = raw; invalid[0x1018] ^= 1; invalid[0x1019] ^= 1;
+    ESP_CHECK(!esp::parse_image(invalid, 0x1000, esp::CHIP_ESP8266, image, &error));
+    ESP_CHECK(error.find("CRC") != std::string::npos); // unchanged XOR still fails
+    invalid = raw; invalid[invalid.size()-1] ^= 1;
+    wr32le(&invalid[0x1014], 0x3a8504e1); // official CRC for the wrong E9 footer
+    ESP_CHECK(!esp::parse_image(invalid, 0x1000, esp::CHIP_ESP8266, image, &error));
+    ESP_CHECK(error.find("checksum") != std::string::npos);
+    invalid = raw; invalid.replace(0x1010, 8, Bytes(8, '\0'));
+    ESP_CHECK(!esp::parse_image(invalid, 0x1000, esp::CHIP_ESP8266, image, &error));
+    ESP_CHECK(error.find("length") != std::string::npos); // cannot strip integrity
+    ESP_CHECK(!esp::parse_flash(raw.substr(0, raw.size()-1), esp::CHIP_UNKNOWN, flash, &error));
+    // Ordinary images at the same offset retain their original strict XOR check.
+    invalid = raw.substr(0, 0x1000) + fixture8266(false); invalid[0x1010] ^= 1;
+    ESP_CHECK(!esp::parse_image(invalid, 0x1000, esp::CHIP_ESP8266, image, &error));
+    ESP_CHECK(error.find("checksum") != std::string::npos);
+    return true;
+}
+
 int esp_image_tests()
 {
     esp_checks = 0;
-    if (!test_valid_images() || !test_corruption() || !test_flash_layout()) return -1;
+    if (!test_valid_images() || !test_corruption() || !test_flash_layout() || !test_arduino_integrity()) return -1;
     printf("[PASS] ESP image bounds, integrity, architecture and flash layout\n");
     return esp_checks;
 }
@@ -235,7 +282,10 @@ static bool dump_fixture(const EspFixture &fixture)
         ESP_CHECK(has_ota);
         bool has_irom = false;
         for (size_t s = 0; s < app.segments.size(); ++s) {
-            if (app.segments[s].mapped && (app.segments[s].address & 0xfff00000) == 0x40000000)
+            const u32 addr = app.segments[s].address;
+            if (app.segments[s].mapped &&
+                (fixture.chip == esp::CHIP_ESP32S3 ? (addr >= 0x42000000u && addr < 0x44000000u)
+                                                   : (addr & 0xfff00000u) == 0x40000000u))
                 has_irom = true;
         }
         ESP_CHECK(app.segments[0].mapped && has_irom);

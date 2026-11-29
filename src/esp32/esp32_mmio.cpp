@@ -5,6 +5,8 @@
 #include "esp32/esp32_rtc_io.h"
 #include "esp32/esp32_analog.h"
 #include "esp32/esp32_phy.h"
+#include "esp32/esp32_wifi_dma.h"
+#include "esp32/esp32_bluetooth.h"
 #include "esp32/esp_aes.h"
 #include "esp/esp_state.h"
 #include "crypto_prims.h"
@@ -14,6 +16,11 @@
  * anonymous zero pages. Configuration storage uses documented writable masks.
  * Timing is deterministic instruction time, not host wall time. */
 namespace {
+struct InvalidateRtcDeadline {
+    u64 &apb,&us;
+    InvalidateRtcDeadline(u64 &a,u64 &u):apb(a),us(u) {}
+    ~InvalidateRtcDeadline() { apb=us=0; }
+};
 struct Register { u32 address, reset, writable; };
 const Register configuration[] = {
     {0x3ff00000,0,1}, {0x3ff00004,0,1}, /* PRO/APP boot remap */
@@ -49,6 +56,7 @@ const Register configuration[] = {
     {0x3ff00488,0,0xffffffff}, {0x3ff0048c,0,0xffffffff},
     {0x3ff00490,0,0xffffffff}, /* CPU record controls */
     {0x3ff005a0,0,0x0fffffff}, /* per-core cache invalid-access interrupt enables */
+    {0x3ff005a8,0,0x3f}, /* SPI1/2/3 shared DMA channel selectors */
     {0x3ff48000,0x1c492000,0x7fffffcf}, /* oscillator/PLL power controls */
     {0x3ff4800c,0,0}, {0x3ff48010,0,0}, {0x3ff48014,0,0},
     {0x3ff4801c,0x28140403,0xffffffff}, /* PLL/XTAL/RC startup and CPU-stall wait counts */
@@ -80,22 +88,14 @@ const Register configuration[] = {
     {0x3ff480d4,0x13ff0000,0x7fffc000}, /* brownout threshold, wait and action enables */
     {0x3ff48478,0,0xffffffff},          /* RTCIO_HALL_SENS_REG */
     {0x3ff48808,0x000a000a,0xffffffff}, /* SENS_SAR_MEAS_WAIT1_REG */
-    {0x3ff4880c,0x00090203,0xffffffff}, /* SENS_SAR_READ_CTRL_REG */
     {0x3ff48810,0x0707338f,0xffffffff}, /* SENS_SAR_MEAS_CTRL_REG */
-    {0x3ff48814,0,0xffffffff},          /* SENS_SAR_READ_STATUS2_REG */
-    {0x3ff4882c,0x00020002,0xffffffff}, /* SENS_SAR_MEAS_WAIT2_REG */
     {0x3ff48834,0xffffffff,0xffffffff}, /* SENS_SAR_ATTEN1_REG */
-    {0x3ff48838,0,0xffffffff},          /* SENS_SAR_START_FORCE_REG */
-    {0x3ff4883c,0,0x3fffffff},          /* SENS_SAR_SLAVE_ADDR1_REG */
     {0x3ff48844,0x60000000,0xffffffff}, /* SENS_SAR_SLAVE_ADDR3_REG (TSENS_OUT=128, TSENS_RDY=1) */
     {0x3ff4884c,0x00060000,0xffffffff}, /* SENS_SAR_TSENS_CTRL_REG */
-    {0x3ff48854,0,0xffffffff},          /* SENS_SAR_MEAS_START1_REG */
     {0x3ff48858,0x02041000,0x0fffffff}, /* SENS_SAR_TOUCH_CTRL1_REG */
     {0x3ff48878,0,0xffffffff},          /* SENS_SAR_TOUCH_OUT3_REG */
     {0x3ff48884,0x00400800,0x7fffffff}, /* SENS_SAR_TOUCH_CTRL2_REG */
     {0x3ff4888c,0x3fffffff,0x3fffffff}, /* SENS_SAR_TOUCH_ENABLE_REG */
-    {0x3ff48890,0,0xffffffff},          /* SENS_SAR_MEAS_START2_REG */
-    {0x3ff48894,0x00041000,0xffffffff}, /* SENS_SAR_TOUCH_CTRL1_REG */
     {0x3ff48898,0,0x03ffffff},          /* SENS_SAR_DAC_CTRL1_REG */
     {0x3ff4889c,0x03000000,0x03ffffff}, /* SENS_SAR_DAC_CTRL2_REG */
     {0x3ff488a0,0x00000003,0x0007ffff}, /* SENS_SAR_MEAS_CTRL2_REG */
@@ -218,6 +218,9 @@ int flash_entry(u32 address)
 bool EspMachine::update_esp32_rtc()
 {
     if(chip_!=esp::CHIP_ESP32)return true;
+    const u64 apb_now=esp32_apb_ticks(),us_now=elapsed_us();
+    if(apb_now<rtc_check_apb_ticks_ && us_now<rtc_check_us_)return true;
+    rtc_check_apb_ticks_=rtc_check_us_=~u64(0);
     /* Both watchdog families participate in the machine's idle deadline.
      * TIMG is clocked from the continuous APB clock, RTC from its slow clock. */
     for(unsigned group=0;group<2;++group) {
@@ -225,7 +228,7 @@ bool EspMachine::update_esp32_rtc()
         const u32 config=stored(registers_,base+0x48,0x4c000);
         if(!(config&0x80000000u))continue;
         u64 deadline=deadline_at(registers_,state);
-        for(unsigned n=0;deadline && esp32_apb_ticks()>=deadline && n<4;++n) {
+        for(unsigned n=0;deadline && apb_now>=deadline && n<4;++n) {
             const unsigned stage=stored(registers_,state+8)&3;
             const unsigned action=(config>>(29-stage*2))&3;
             /* Advance before queuing a reset. CPU-only resets preserve the
@@ -238,11 +241,12 @@ bool EspMachine::update_esp32_rtc()
             }
             deadline=deadline_at(registers_,state);
         }
+        if(deadline && deadline<rtc_check_apb_ticks_)rtc_check_apb_ticks_=deadline;
     }
     u32 config=stored(registers_,0x3ff4808c,0x4c80);
     if(config&0x80000000u) {
         u64 deadline=stored(registers_,RTC_WDT_DEADLINE)|((u64)stored(registers_,RTC_WDT_DEADLINE+4)<<32);
-        for(unsigned n=0;deadline && elapsed_us()>=deadline && n<4;++n) {
+        for(unsigned n=0;deadline && us_now>=deadline && n<4;++n) {
             unsigned stage=stored(registers_,RTC_WDT_STAGE)&3;
             unsigned action=(config>>(28-stage*3))&7;
             arm_rtc_wdt(registers_,deadline,(stage+1)&3);
@@ -256,6 +260,7 @@ bool EspMachine::update_esp32_rtc()
             }
             deadline=stored(registers_,RTC_WDT_DEADLINE)|((u64)stored(registers_,RTC_WDT_DEADLINE+4)<<32);
         }
+        if(deadline)rtc_check_us_=deadline;
     }
     interrupts_.set_source(46,(stored(registers_,0x3ff48040)&stored(registers_,0x3ff4803c))!=0);
     return true;
@@ -285,6 +290,23 @@ bool EspMachine::cycles_to_esp32_rtc(u64 &cycles) const
     return found;
 }
 
+const u8 *EspMachine::esp32_mmu_fetch(u32 address)
+{
+    // A complete instruction inside one page needs only one translation.
+    // Resolve anew each time so MMU rewrites, core changes and flash writes
+    // cannot leave stale host pointers. The ordinary bus reports all faults.
+    if(address<0x400d0000u || address>=0x40c00000u || (address&0xffffu)>0xfffdu)return 0;
+    const u32 control=active_core_?0x3ff00058:0x3ff00040;
+    if(!(stored(registers_,control,active_core_?0x10:8)&8))return 0;
+    const u32 cell=0x3ff10000u+active_core_*0x2000+flash_entry(address)*4;
+    std::map<u32,u32>::const_iterator mapping=registers_.find(cell);
+    if(mapping==registers_.end() || (mapping->second&0x100))return 0;
+    const size_t physical=((size_t)(mapping->second&0xff)<<16)|(address&0xffff);
+    if(physical+3>flash_.size())return 0;
+    esp32_cache::record_mmu_entry(registers_,active_core_,mapping->second);
+    return (const u8 *)flash_.data()+physical;
+}
+
 bool EspMachine::esp32_mmu_read(u32 address, unsigned size, u32 &value,
                                bool instruction, bool &handled)
 {
@@ -312,9 +334,73 @@ bool EspMachine::esp32_mmu_read(u32 address, unsigned size, u32 &value,
     return true;
 }
 
+esp32_ble_radio::Result EspMachine::receive_ble(unsigned channel,const Bytes &packet,
+                                               int rssi,std::string *error)
+{
+    if(error)error->clear();
+    if(chip_!=esp::CHIP_ESP32) {
+        if(error)*error="BLE is unavailable on ESP8266";
+        return esp32_ble_radio::ERROR;
+    }
+    if(!ble_enabled_)return esp32_ble_radio::EMPTY;
+    if(!update_bluetooth()) {
+        if(error)*error=diagnostic_;
+        return esp32_ble_radio::ERROR;
+    }
+    std::string reason;
+    const esp32_ble_radio::Result result=ble_tx_.receive(channel,packet,rssi,elapsed_us(),reason);
+    if(error)*error=reason;
+    return result;
+}
+
+bool EspMachine::update_bluetooth()
+{
+    const u64 now=elapsed_us();
+    esp32_bluetooth::advance(registers_,now);
+    if(ble_tx_.due(now) && !ble_tx_.advance(*this,registers_,now,
+        esp32_bluetooth::clock_us(registers_,true,now),diagnostic_)) {
+        stopped_=XTENSA_MEMORY_FAULT;return false;
+    }
+    interrupts_.set_source(6,esp32_bluetooth::interrupt(registers_));
+    interrupts_.set_source(7,(stored(registers_,0x3ff7120c)&stored(registers_,0x3ff71210))!=0);
+    bluetooth_event_us_=esp32_bluetooth::next_event(registers_);
+    return true;
+}
+
+bool EspMachine::set_i2c_bus(unsigned controller,Esp32I2c::Bus *bus)
+{
+    return chip_==esp::CHIP_ESP32 && controller<2 && i2c_[controller].attach(bus);
+}
+
+bool EspMachine::set_spi_bus(unsigned controller,Esp32Spi::Bus *bus)
+{
+    if(chip_==esp::CHIP_ESP8266)return controller==1 && hspi_.attach(bus);
+    return chip_==esp::CHIP_ESP32 && controller>=2 && controller<=3 && spi_[controller-2].attach(bus);
+}
+
 bool EspMachine::esp32_mmio_read(u32 address, u32 &value)
 {
+    const int master_spi=Esp32Spi::controller(address);
+    if(master_spi>=0) {
+        const bool result=spi_[master_spi].read(address&0xfff,esp32_apb_ticks(),value);
+        interrupts_.set_source(30+master_spi,spi_[master_spi].interrupt());
+        interrupts_.set_source(53+master_spi,spi_[master_spi].dma_interrupt());
+        if(!result && spi_[master_spi].error())return fault(spi_[master_spi].error(),address);
+        return result;
+    }
+    const int i2c=Esp32I2c::controller(address);
+    if(i2c>=0) {
+        const bool result=i2c_[i2c].read(address&0xfff,esp32_apb_ticks(),value);
+        interrupts_.set_source(49+i2c,i2c_[i2c].interrupt());
+        return result;
+    }
+    if(Esp32Ledc::handles(address)) {
+        const bool result=ledc_.read(address,esp32_apb_ticks(),elapsed_us(),value);
+        interrupts_.set_source(43,ledc_.interrupt());
+        return result;
+    }
     if(address>=0x60008800 && address<=0x600088ff)address=address-0x60008800+0x3ff48800;
+    if(EspAdc::handles(address))return adc_.read(registers_,address,elapsed_us(),value);
     if(address>=0x60011000 && address<=0x60011fff)address=address-0x60011000+0x3ff51000;
     /* Espressif libpp hal_now and lmacAdjustTimestamp use this 32-bit MAC
      * microsecond counter. PHY code uses its APB alias. Derive both views
@@ -324,7 +410,11 @@ bool EspMachine::esp32_mmio_read(u32 address, u32 &value)
     const esp32_analog::Result analog=esp32_analog::read(registers_,address,value);
     if(analog!=esp32_analog::UNHANDLED)return analog==esp32_analog::OK;
     const esp32_phy::Result phy=esp32_phy::read(registers_,address,value,elapsed_us());
-    if(phy!=esp32_phy::UNHANDLED)return phy==esp32_phy::OK;
+    if(phy!=esp32_phy::UNHANDLED) {
+        const u32 canon=address>=0x60000000?address-0x60000000+0x3ff40000:address;
+        if(phy==esp32_phy::OK && canon>=0x3ff71000 && canon<0x3ff71300 && !update_bluetooth())return false;
+        return phy==esp32_phy::OK;
+    }
     if(address==0x3ff480c8 || (address>=0x3ff48400 && address<=0x3ff484b0)) {
         u32 inputs=0;
         if(address==0x3ff48424)for(unsigned i=0;i<18;++i) {
@@ -419,7 +509,42 @@ bool EspMachine::esp32_mmio_read(u32 address, u32 &value)
 
 bool EspMachine::esp32_mmio_write(u32 address, u32 value)
 {
+    // Watchdog feeds/configuration and RTC clock/interrupt writes can change
+    // deadlines. Invalidate after every exit, including early device returns.
+    InvalidateRtcDeadline invalidate(rtc_check_apb_ticks_,rtc_check_us_);
+    const int master_spi=Esp32Spi::controller(address);
+    if(master_spi>=0) {
+        if(!(address&0xfff) && (value&(1u<<18)) && spi_[master_spi].dma_armed()) {
+            const unsigned other=1-(unsigned)master_spi;
+            if(spi_[other].dma_busy() && spi_[master_spi].dma_channel()==spi_[other].dma_channel())
+                return fault("ESP32 SPI DMA channel is already used by the other controller",address);
+        }
+        const bool result=spi_[master_spi].write(address&0xfff,esp32_apb_ticks(),value);
+        interrupts_.set_source(30+master_spi,spi_[master_spi].interrupt());
+        interrupts_.set_source(53+master_spi,spi_[master_spi].dma_interrupt());
+        if(!result && spi_[master_spi].error())return fault(spi_[master_spi].error(),address);
+        return result;
+    }
+    const int i2c=Esp32I2c::controller(address);
+    if(i2c>=0) {
+        const bool result=i2c_[i2c].write(address&0xfff,esp32_apb_ticks(),value);
+        interrupts_.set_source(49+i2c,i2c_[i2c].interrupt());
+        if(!result && i2c_[i2c].error())return fault(i2c_[i2c].error(),address);
+        return result;
+    }
+    if(Esp32Ledc::handles(address)) {
+        update_gpio_interrupts();
+        const bool result=ledc_.write(address,esp32_apb_ticks(),elapsed_us(),value);
+        interrupts_.set_source(43,ledc_.interrupt());
+        update_gpio_interrupts();
+        return result;
+    }
     if(address>=0x60008800 && address<=0x600088ff)address=address-0x60008800+0x3ff48800;
+    if(EspAdc::handles(address)) {
+        const u32 clocks=stored(registers_,0x3ff48070,0x08002210);
+        const unsigned fast_khz=(clocks&(1u<<29))?((clocks&(1u<<6))?0:8000):xtal_frequency()*250;
+        return adc_.write(registers_,address,elapsed_us(),fast_khz,value,diagnostic_);
+    }
     if(address>=0x60011000 && address<=0x60011fff)address=address-0x60011000+0x3ff51000;
     if((address==0x3ff4e060 || address==0x6000e060) && (value&~3u)==0) {
         registers_[0x3ff4e060]=value;
@@ -427,10 +552,22 @@ bool EspMachine::esp32_mmio_write(u32 address, u32 value)
     }
     const esp32_analog::Result analog=esp32_analog::write(registers_,address,value,diagnostic_,elapsed_us(),xtal_frequency()*1000);
     if(analog!=esp32_analog::UNHANDLED)return analog==esp32_analog::OK;
-    const esp32_phy::Result phy=esp32_phy::write(registers_,address,value,diagnostic_,elapsed_us());
+    const u32 canon=address>=0x60000000?address-0x60000000+0x3ff40000:address;
+    const bool tx_queue=canon>=0x3ff73ce8 && canon<=0x3ff73d20 && ((0x3ff73d20-canon)&7)==0;
+    const bool queue_existed=tx_queue && registers_.find(canon)!=registers_.end();
+    const u32 previous_queue=tx_queue?stored(registers_,canon):0;
+    const esp32_phy::Result phy=esp32_phy::write(registers_,address,value,diagnostic_,elapsed_us(),xtal_mhz_);
     if(phy!=esp32_phy::UNHANDLED) {
         if(phy!=esp32_phy::OK)return false;
-        const u32 canon=address>=0x60000000?address-0x60000000+0x3ff40000:address;
+        if(canon==0x3ff71200) {
+            if(value&0xc0000000u)ble_tx_.reset();
+            const bool enabled=(stored(registers_,canon)&0x100)!=0;
+            if(ble_enabled_ && !enabled)ble_tx_.cancel();
+            ble_enabled_=enabled;
+        }
+        if(canon>=0x3ff71000 && canon<0x3ff71300 && !update_bluetooth())return false;
+        if(canon==0x3ff73cb8)
+            registers_[canon]=(stored(registers_,canon)&~0x2000u)|(wifi_tx_.pending()?0x2000u:0);
         if(canon==0x3ff73c4c) {
             registers_[0x3ff73c48]=stored(registers_,0x3ff73c48)&~value;
             registers_[0x3ff73c4c]=0;
@@ -455,42 +592,12 @@ bool EspMachine::esp32_mmio_write(u32 address, u32 value)
                 }
             }
             registers_[0xffff3010u]=stored(registers_,0xffff3010u)+1;
-        } else if(canon>=0x3ff73ce8 && canon<=0x3ff73d20 && ((0x3ff73d20-canon)&7)==0 &&
-                  (value&0xc0000000u)==0xc0000000u) {
-            const unsigned q=(0x3ff73d20-canon)/8;
-            const u32 desc=0x3ff00000u|(value&0x000fffffu);
-            Bytes frame;
-            u32 cur=desc;
-            for(unsigned seg=0;seg<16 && cur>=0x3ffae000u && cur<0x40000000u;++seg) {
-                u32 w0=0,buf=0,next=0;
-                if(!read(cur,4,w0,false) || !read(cur+4,4,buf,false) || !read(cur+8,4,next,false))break;
-                const unsigned len=(w0>>12)&0xfffu;
-                if(buf>=0x3ffae000u && buf<0x40000000u && len>0 && frame.size()+len<=2048) {
-                    for(unsigned i=0;i<len;++i) {
-                        u32 b=0;read(buf+i,1,b,false);
-                        frame.push_back((char)(b&0xffu));
-                    }
-                }
-                write(cur,4,w0&~0x80000000u);
-                if((w0&0x40000000u) || next<0x3ffae000u || next>=0x40000000u || next==cur)break;
-                cur=next;
-            }
-            registers_[canon]=value&~0x40000000u;
-            registers_[0x3ff73cc8]=stored(registers_,0x3ff73cc8)|(1u<<q);
-            registers_[0x3ff74270-60*q]=(1u<<25)|(1u<<24);
-            registers_[0x3ff74284-60*q]=stored(registers_,0x3ff74258-60*q)&0xfffu;
-            registers_[0x3ff73cb8]=stored(registers_,0x3ff73cb8)&~0x2000u;
-            registers_[0xffff3000u]=stored(registers_,0xffff3000u)+1;
-            registers_[0x3ff73c48]=stored(registers_,0x3ff73c48)|0x80u;
-            if(wifi_dma_.air() && frame.size()>=10) {
-                Esp8266WifiDma::Frame tx_frame;
-                tx_frame.queue=q;tx_frame.rate=11;tx_frame.descriptor=desc;
-                tx_frame.ack_requested=(u8(frame[4])&1u)==0;
-                tx_frame.started=tx_frame.air_finished=tx_frame.completed=esp32_apb_ticks();
-                tx_frame.outcome=Esp8266WifiDma::SUCCESS;
-                tx_frame.bytes=frame;
-                wifi_dma_.air()->transmit(tx_frame);
-            }
+        } else if(tx_queue) {
+            // Generic PHY validation must not publish a queue command before
+            // descriptor validation. Due older transfers may still complete.
+            if(queue_existed)registers_[canon]=previous_queue;else registers_.erase(canon);
+            if(!wifi_tx_.write(*this,registers_,canon,value,wifi_air_if_ready(),
+                              elapsed_us(),&diagnostic_))return false;
         }
         if(canon==0x3ff73c40 || canon==0x3ff73c48 || canon==0x3ff73c4c ||
            (canon>=0x3ff73ce8 && canon<=0x3ff73d20)) {
@@ -501,7 +608,15 @@ bool EspMachine::esp32_mmio_write(u32 address, u32 value)
     }
     if(address==0x3ff480c8 || (address>=0x3ff48400 && address<=0x3ff484b0)) {
         update_gpio_interrupts();
-        const esp32_rtc_io::Result rtc=esp32_rtc_io::write(registers_,address,value,diagnostic_);
+        u64 drive[2]={0,0};
+        for(unsigned i=0;i<(address==0x3ff48474?40u:18u);++i) {
+            const unsigned pin=address==0x3ff48474?i:esp32_rtc_io::gpio(i);bool input,output,enabled;
+            if(gpio_state(pin,input,output,enabled)) {
+                if(output)drive[0]|=u64(1)<<pin;
+                if(enabled)drive[1]|=u64(1)<<pin;
+            }
+        }
+        const esp32_rtc_io::Result rtc=esp32_rtc_io::write(registers_,address,value,diagnostic_,drive);
         if(rtc!=esp32_rtc_io::UNHANDLED){update_gpio_interrupts();return rtc==esp32_rtc_io::OK;}
     }
     if(address>=0x3ff01000 && address<=0x3ff01040)
@@ -552,30 +667,41 @@ bool EspMachine::esp32_mmio_write(u32 address, u32 value)
     }
     esp_spi::Result spi = esp_spi::write(chip_,registers_,flash_,address,value,&diagnostic_,&psram_);
     if (spi != esp_spi::UNHANDLED) return spi == esp_spi::OK;
+    const bool adc_control=address==0x3ff48800 || address==0x3ff4880c || address==0x3ff4882c ||
+        address==0x3ff48890 || address==0x3ff66010;
+    if(adc_control)adc_.synchronize(registers_,elapsed_us());
     esp32_rng::Result rng=esp32_rng::write(registers_,address,value,&diagnostic_);
-    if(rng!=esp32_rng::UNHANDLED)return rng==esp32_rng::OK;
+    if(rng!=esp32_rng::UNHANDLED) {
+        if(adc_control && rng==esp32_rng::OK)adc_.synchronize(registers_,elapsed_us());
+        return rng==esp32_rng::OK;
+    }
     if (address >= 0x3ff03000 && address < 0x3ff03080 && !(address&3)) {
         if (!(stored(registers_,0x3ff0001c)&2) || (stored(registers_,0x3ff00020)&10))
             return fault("ESP32 SHA clock disabled or engine held in reset",address);
         registers_[address] = value; return true;
     }
-    if (address == 0x3ff03090 || address == 0x3ff03094 || address == 0x3ff03098) {
+    if (address >= 0x3ff03080 && address <= 0x3ff03098 && !(address&3) && (address&15)<12) {
         if (!(value&1)) return true;
         if (!(stored(registers_,0x3ff0001c)&2) || (stored(registers_,0x3ff00020)&10))
             return fault("ESP32 SHA clock disabled or engine held in reset",address);
-        if (address != 0x3ff03090 && !stored(registers_,SHA_STARTED))
-            return fault("ESP32 SHA256 context has not been started",address);
-        if (address == 0x3ff03098) {
-            for (unsigned i=0;i<8;++i) registers_[0x3ff03000+i*4] = stored(registers_,SHA_STATE+i*4);
+        const unsigned algorithm=(address-0x3ff03080)/16, command=address&15;
+        const unsigned words=algorithm?8:5;
+        const u32 state_base=SHA_STATE+algorithm*0x100, started=SHA_STARTED+algorithm*0x100;
+        if (command != 0 && !stored(registers_,started))
+            return fault("ESP32 SHA context has not been started",address);
+        if (command == 8) {
+            for (unsigned i=0;i<words;++i) registers_[0x3ff03000+i*4] = stored(registers_,state_base+i*4);
             return true;
         }
-        static const u32 initial[]={0x6a09e667,0xbb67ae85,0x3c6ef372,0xa54ff53a,0x510e527f,0x9b05688c,0x1f83d9ab,0x5be0cd19};
+        static const u32 initial[2][8]={
+            {0x67452301,0xefcdab89,0x98badcfe,0x10325476,0xc3d2e1f0,0,0,0},
+            {0x6a09e667,0xbb67ae85,0x3c6ef372,0xa54ff53a,0x510e527f,0x9b05688c,0x1f83d9ab,0x5be0cd19}};
         u32 state[8]; u8 block[64];
-        for (unsigned i=0;i<8;++i) state[i] = address == 0x3ff03090 ? initial[i] : stored(registers_,SHA_STATE+i*4);
+        for (unsigned i=0;i<words;++i) state[i] = command == 0 ? initial[algorithm][i] : stored(registers_,state_base+i*4);
         for (unsigned i=0;i<16;++i) wr32be(block+i*4,stored(registers_,0x3ff03000+i*4));
-        sha256_compress(state,block);
-        for (unsigned i=0;i<8;++i) registers_[SHA_STATE+i*4] = state[i];
-        registers_[SHA_STARTED] = 1;
+        if(algorithm)sha256_compress(state,block);else sha1_compress(state,block);
+        for (unsigned i=0;i<words;++i) registers_[state_base+i*4] = state[i];
+        registers_[started] = 1;
         return true;
     }
     if (address == 0x3ff48000 && (value & 0x80000030)) {
@@ -643,32 +769,61 @@ bool EspMachine::esp32_mmio_write(u32 address, u32 value)
         return true;
     }
     if (address == 0x3ff5a114) { registers_[0x3ff5a108] &= ~(value & 3); return true; }
-    if (address == 0x3ff48854 || address == 0x3ff48890) {
-        if (value & (1u << 17)) {
-            registers_[address] = (value & ~(1u << 17)) | (1u << 16) | 0x800;
-        } else {
-            registers_[address] = value;
-        }
-        return true;
-    }
     const Register *reg = find_register(address);
     if (reg && reg->writable) {
         if(address==0x3ff0001c || address==0x3ff00020)
             esp_aes::synchronize(registers_,esp32_apb_ticks());
-        registers_[address] = (stored(registers_,address,reg->reset) & ~reg->writable) |
+        const u32 previous=stored(registers_,address,reg->reset);
+        registers_[address] = (previous & ~reg->writable) |
                               (value & reg->writable);
+        if(address==0x3ff000c0 || address==0x3ff000c4) {
+            for(unsigned i=0;i<2;++i) {
+                const u32 bit=1u<<(i?18:7);
+                i2c_[i].control((stored(registers_,0x3ff000c0,0xf9c1e06f)&bit)!=0,
+                    (stored(registers_,0x3ff000c4)&bit)!=0,esp32_apb_ticks());
+                interrupts_.set_source(49+i,i2c_[i].interrupt());
+                const u32 spi_bit=1u<<(i?16:6);
+                spi_[i].control((stored(registers_,0x3ff000c0,0xf9c1e06f)&spi_bit)!=0,
+                    (stored(registers_,0x3ff000c4)&spi_bit)!=0,esp32_apb_ticks());
+                interrupts_.set_source(30+i,spi_[i].interrupt());
+            }
+            ledc_.control((stored(registers_,0x3ff000c0,0xf9c1e06f)&(1u<<11))!=0,
+                (stored(registers_,0x3ff000c4)&(1u<<11))!=0,esp32_apb_ticks(),elapsed_us());
+            interrupts_.set_source(43,ledc_.interrupt());
+            update_gpio_interrupts();
+        }
+        if(address==0x3ff000c0 || address==0x3ff000c4 || address==0x3ff005a8) {
+            const u32 channels=stored(registers_,0x3ff005a8);
+            for(unsigned i=0;i<2;++i) {
+                spi_[i].dma_control((stored(registers_,0x3ff000c0,0xf9c1e06f)&(1u<<22))!=0,
+                    (stored(registers_,0x3ff000c4)&(1u<<22))!=0,(channels>>(2+2*i))&3,esp32_apb_ticks());
+                interrupts_.set_source(30+i,spi_[i].interrupt());
+                interrupts_.set_source(53+i,spi_[i].dma_interrupt());
+            }
+        }
         if(address==0x3ff005a0)esp32_cache::update_interrupt(registers_,interrupts_);
         if(address==0x3ff00020 && (value&0x19))esp_aes::reset(registers_);
         if (address == 0x3ff00020 && (value&10)) {
             for (unsigned i=0;i<32;++i) registers_.erase(0x3ff03000+i*4);
-            for (unsigned i=0;i<8;++i) registers_.erase(SHA_STATE+i*4);
-            registers_.erase(SHA_STARTED);
+            for(unsigned algorithm=0;algorithm<2;++algorithm) {
+                for (unsigned i=0;i<8;++i) registers_.erase(SHA_STATE+algorithm*0x100+i*4);
+                registers_.erase(SHA_STARTED+algorithm*0x100);
+            }
         }
         if(address==0x3ff000c4 && (value&16))esp32_rng::reset_i2s(registers_);
         if(address==0x3ff000c4 && (value&(1u<<21)))esp32_rng::reset_i2s(registers_,1);
         if(address==0x3ff000d0 && (value&1))esp32_phy::reset_baseband(registers_);
         if(address==0x3ff000d0 && (value&2))esp32_phy::reset_frontend(registers_);
-        if(address==0x3ff000d0 && (value&4))esp32_phy::reset_mac(registers_);
+        if(address==0x3ff000d0 && (value&4)) {
+            wifi_tx_.reset();esp32_phy::reset_mac(registers_);interrupts_.set_source(0,false);
+        }
+        /* Restart the BT clock at release as well as assertion: elapsed
+         * host time while RW_BTMAC reset was held cannot advance it. */
+        if(address==0x3ff000d0 && ((previous|value)&512)) {
+            ble_tx_.reset();ble_enabled_=false;
+            esp32_phy::reset_bluetooth(registers_,elapsed_us());
+            if(!update_bluetooth())return false;
+        }
         if(address==0x3ff4803c)interrupts_.set_source(46,(stored(registers_,0x3ff48040)&value)!=0);
         if (address == 0x3ff0003c || address == 0x3ff48070 || address == 0x3ff66000) {
             unsigned source = (stored(registers_,0x3ff48070,0x08002210) >> 27) & 3;

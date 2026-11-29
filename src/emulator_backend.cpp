@@ -19,12 +19,14 @@ struct BackendRegistration {
  * register here without adding their hardware fields to Beken's Chip. */
 const BackendRegistration extra_backends[] = {
     {"ESP8266", "Espressif", "Xtensa LX106", 17, 0, 1, build_esp_backend},
-    {"ESP32", "Espressif", "Xtensa LX6", 40, 0, 7, build_esp_backend}
+    {"ESP32", "Espressif", "Xtensa LX6", 40, 0, 7, build_esp_backend},
+    {"ESP32-S3", "Espressif", "Xtensa LX7", 49, 0, 7, build_esp_backend}
 };
 
 BackendBuilder lookup(const std::string &name, BackendInfo &info)
 {
     std::string chip = upper(strip(name));
+    if (chip == "ESP32S3") chip = "ESP32-S3";
     const Chip *beken = find_chip(chip);
     if (beken) {
         info = BackendInfo(chip, "Beken", "ARM", beken->gpio_pins, 1, 2);

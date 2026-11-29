@@ -15,7 +15,20 @@ int esp32_analog_tests()
     ANALOG_CHECK(write(r,0x3ff4e010,0,error)==OK && read(r,0x6000e010,value)==OK && value==0);
     ANALOG_CHECK(write(r,0x3ff4e044,0x3ff00,error)==OK);
     ANALOG_CHECK(write(r,0x6000e010,0x00000366,error)==ERROR);
+    /* The readback selection cannot gate writes. Real IDF/POWCT Bluetooth
+     * wake restores BBADC_CAL_7_0 after a different analog-block read. */
+    ANALOG_CHECK(write(r,0x3ff4e010,0x01340c66,error)==OK);
+    ANALOG_CHECK(write(r,0x6000e010,0x00000c66,error)==ERROR);
+    ANALOG_CHECK(read(r,0x3ff4e010,value)==OK && value==0x01340c66);
+    ANALOG_CHECK(read(r,0x3ff4e044,value)==OK && value==0x3ff00);
     ANALOG_CHECK(write(r,0x3ff4e044,0x1ff00,error)==OK);
+    ANALOG_CHECK(write(r,0x3ff4e010,0x00000c66,error)==OK);
+    ANALOG_CHECK(read(r,0x6000e010,value)==OK && value==0x00340c66);
+    ANALOG_CHECK(write(r,0x3ff4e044,0x3ff00,error)==OK);
+    ANALOG_CHECK(write(r,0x6000e010,0x01000c66,error)==OK); /* actual wake write */
+    ANALOG_CHECK(write(r,0x3ff4e044,0x1ff00,error)==OK);
+    ANALOG_CHECK(write(r,0x3ff4e010,0x00000c66,error)==OK);
+    ANALOG_CHECK(read(r,0x3ff4e010,value)==OK && value==0x00000c66);
     ANALOG_CHECK(write(r,0x3ff4e010,0x00000d66,error)==ERROR); /* no unknown analog cell */
     ANALOG_CHECK(write(r,0x3ff4e000,0x00000366,error)==ERROR); /* BBPLL is on host4 */
     /* Espressif wr_rf_freq_mem selects a word, stages payload, pulses bit9. */
@@ -49,6 +62,7 @@ int esp32_analog_tests()
     ANALOG_CHECK(read(r,0x3ff4e160,value)==UNHANDLED);
     /* RF SDM and PLL are separate devices on hosts0/1. A configuration
      * write cannot manufacture a calibration result. */
+    ANALOG_CHECK(!radio_state(r,40000,0).enabled && radio_state(r,40000,0).frequency_khz==0);
     ANALOG_CHECK(write(r,0x3ff4e000,0x01f30163,error)==OK);
     ANALOG_CHECK(write(r,0x6000e000,0x00000163,error)==OK);
     ANALOG_CHECK(read(r,0x3ff4e000,value)==OK && value==0x00f30163);
@@ -60,20 +74,27 @@ int esp32_analog_tests()
     ANALOG_CHECK(write(r,0x3ff4e000,0x01300363,error)==OK);
     ANALOG_CHECK(write(r,0x3ff4e000,0x01000463,error)==OK);
     ANALOG_CHECK(write(r,0x3ff4e000,0x01000563,error)==OK);
+    ANALOG_CHECK(radio_state(r,40000,0).frequency_khz==2400000 && radio_state(r,40000,0).enabled);
+    ANALOG_CHECK(write(r,0x3ff4e000,0x01070063,error)==OK);
+    ANALOG_CHECK(!radio_state(r,40000,0).enabled);
+    ANALOG_CHECK(write(r,0x3ff4e000,0x01170063,error)==OK);
     ANALOG_CHECK(write(r,0x3ff4e004,0x017f0062,error,100,40000)==OK); /* reset6, trigger5 already high */
     ANALOG_CHECK(write(r,0x3ff4e004,0x015f0062,error,101,40000)==OK); /* trigger low */
     ANALOG_CHECK(write(r,0x3ff4e004,0x017f0062,error,102,40000)==OK); /* trigger rising */
     ANALOG_CHECK(write(r,0x3ff4e004,0x013f0062,error,103,40000)==OK); /* release reset, start */
+    ANALOG_CHECK(radio_state(r,40000,122).calibration_pending && !radio_state(r,40000,122).calibration_held);
     ANALOG_CHECK(write(r,0x3ff4e004,0x00000762,error,122,40000)==OK);
     ANALOG_CHECK(read(r,0x3ff4e004,value)==OK && !(value&0x00800000));
     ANALOG_CHECK(write(r,0x3ff4e004,0x00000762,error,123,40000)==OK);
     ANALOG_CHECK(read(r,0x3ff4e004,value)==OK && (value&0x00800000));
+    ANALOG_CHECK(!radio_state(r,40000,123).calibration_pending);
     ANALOG_CHECK(write(r,0x3ff4e004,0x00000562,error,123,40000)==OK);
     ANALOG_CHECK(read(r,0x3ff4e004,value)==OK && ((value>>16)&255)==137);
     ANALOG_CHECK(write(r,0x3ff4e004,0x00000662,error,123,40000)==OK);
     ANALOG_CHECK(read(r,0x3ff4e004,value)==OK && ((value>>16)&15)==4); /* remaining quarter-MHz trim */
     ANALOG_CHECK(write(r,0x3ff4e004,0x010f0662,error,123,40000)==ERROR);
     ANALOG_CHECK(write(r,0x3ff4e004,0x017f0062,error,124,40000)==OK); /* reset cancels result */
+    ANALOG_CHECK(radio_state(r,40000,124).calibration_held && !radio_state(r,40000,124).calibration_pending);
     ANALOG_CHECK(write(r,0x3ff4e004,0x00000762,error,200,40000)==OK);
     ANALOG_CHECK(read(r,0x3ff4e004,value)==OK && !(value&0x00800000));
     ANALOG_CHECK(write(r,0x3ff4e004,0x01ff0562,error)==ERROR); /* trim/result is not writable */
@@ -202,6 +223,17 @@ int esp32_analog_tests()
     ANALOG_CHECK(read(r,0x3ff4e000,value)==OK && ((value>>16)&255)==0x4c);
     ANALOG_CHECK(write(r,0x3ff4e0c4,0x100,error)==ERROR); /* program execution remains explicit */
     ANALOG_CHECK(write(r,0x3ff4e144,0,error)==UNHANDLED);
+    /* A sequenced reset/trigger/release observes the previous control value
+     * at each step, just like three direct I2C writes. */
+    ANALOG_CHECK(write(r,0x3ff4e100,0x111,error)==OK);
+    ANALOG_CHECK(write(r,0x3ff4e0d8,0x00620062,error)==OK);
+    ANALOG_CHECK(write(r,0x3ff4e0dc,0x62,error)==OK);
+    ANALOG_CHECK(write(r,0x3ff4e130,0x00206040,error)==OK);
+    ANALOG_CHECK(write(r,0x3ff4e0c4,0x10000d00,error,2000)==OK);
+    ANALOG_CHECK(radio_state(r,40000,2019).calibration_pending);
+    ANALOG_CHECK(!radio_state(r,40000,2020).calibration_pending);
+    ANALOG_CHECK(write(r,0x3ff4e004,0x00000762,error,2020)==OK);
+    ANALOG_CHECK(read(r,0x3ff4e004,value)==OK && (value&0x00800000));
 #undef ANALOG_CHECK
     return checks;
 }

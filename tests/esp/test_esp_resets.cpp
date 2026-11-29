@@ -73,6 +73,16 @@ int esp_reset_tests()
         machine.cpu().set_pc(0x4000855c);machine.cpu().set_reg(0,image.entry_point);
         CHECK(machine.step()==XTENSA_OK && machine.cpu().reg(2)==expected[i]);
     }
+    /* Without an external ROM image, stepping PRO_CPU from 0x40000400 after a
+     * reset reloads the flash image entry point while preserving RTC memory. */
+    CHECK(machine.load(flash,layout,false));
+    CHECK(machine.step()==XTENSA_OK && machine.cpu().reg(2)==17);
+    CHECK(machine.write(0x3ff480b8,4,0xaabbccddu));
+    CHECK(machine.write(0x3ff48000,4,0x80000000u));
+    CHECK(machine.step()==XTENSA_OK && machine.reset_count()==1 && machine.cpu().pc()==0x40000400u);
+    CHECK(machine.step()==XTENSA_OK && machine.cpu().pc()==image.entry_point && machine.rom_calls()==1);
+    CHECK(machine.step()==XTENSA_OK && machine.cpu().reg(2)==17);
+    CHECK(machine.read(0x3ff480b8,4,value,false) && value==0xaabbccddu);
     /* The LX106 software-reset register resets the digital domain and
      * resumes the ROM reset vector. RTC scratch/RAM and the external flash
      * survive; the serial transcript belongs to the host, not the FIFO. */

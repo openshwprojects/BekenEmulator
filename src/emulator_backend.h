@@ -20,17 +20,22 @@ struct BackendInfo {
 
 struct BackendStatus {
     struct Gpio {
-        bool input, output, enabled;
-        Gpio() : input(false), output(false), enabled(false) {}
+        bool input, output, enabled, pullup;
+        Gpio() : input(false), output(false), enabled(false), pullup(false) {}
     };
     u32 pc;
     u64 instructions;
     u64 elapsed_us;
     bool elapsed_us_known;
+    unsigned reset_count;
+    bool forward_listening;
     bool faulted;
     std::string diagnostic;
+    std::string pwm_summary;
     std::map<int, Gpio> gpio;
-    BackendStatus() : pc(0), instructions(0), elapsed_us(0), elapsed_us_known(false), faulted(false) {}
+    BackendStatus()
+        : pc(0), instructions(0), elapsed_us(0), elapsed_us_known(false),
+          reset_count(0), forward_listening(false), faulted(false) {}
 };
 
 class EmulatorBackend {
@@ -46,10 +51,13 @@ public:
     virtual BackendStatus status() const = 0;
     virtual void trace_pc(u32 address) = 0;
     virtual void set_uart_sink(void (*sink)(void *, int, u8), void *ctx) = 0;
+    virtual void set_net_sink(void (* /*sink*/)(void *, const std::string &), void * /*ctx*/) {}
+    virtual void set_frame_sink(void (* /*sink*/)(void *, const std::string &, const Bytes &, u64), void * /*ctx*/) {}
     /* UART numbers follow the chip's hardware names (ESP UART0, Beken UART1).
      * False means that port/pin cannot accept the requested input. */
     virtual bool feed_uart(unsigned port, const Bytes &bytes) = 0;
     virtual bool set_gpio_input(int pin, int level) = 0;
+    virtual bool set_adc_input(int /*channel*/, int /*value*/, bool /*millivolts*/ = false) { return false; }
     virtual void attach_wifi_peer(const std::string & /*role*/, const std::string & /*ssid*/, int /*channel*/,
                                   const Bytes & /*peer_mac*/, const std::string & /*passphrase*/,
                                   const std::vector<std::pair<int, int> > & /*forwards*/, bool /*net_out*/,
@@ -57,6 +65,8 @@ public:
                                   const std::vector<std::pair<std::string, Bytes> > & /*mqtt_pubs*/,
                                   const std::vector<Bytes> & /*tls_psks*/, bool /*tuya_legacy_identity_psk*/) {}
     virtual void set_pcap_ip(const std::string & /*path*/) {}
+    virtual bool forward_listening() const { return false; }
+    virtual void close_network() {}
     /* Compatibility access for existing Beken-only network/UI controls. New
      * front ends use the common interface; an ESP backend never instantiates
      * ARM or the Beken memory/peripheral state. */

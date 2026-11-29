@@ -3,6 +3,7 @@
  * run/stop lifecycle, the worker thread and the poll loop. Window creation and
  * layout live in sim_ui.cpp. */
 #include "sim_ui.h"
+#include "esp/esp_adc.h"
 #include "netstack.h"
 #include "wifipeer.h"
 #include "beken/beken_crypto.h"
@@ -158,6 +159,8 @@ std::string SimUI::summary_text()
     StrList parts;
     if (o["boot"] == "1")
         parts.push_back("boot ROM");
+    if (o["rom_hle"] == "1")
+        parts.push_back("ROM HLE");
     if (o["xvr_selfclear"] == "1")
         parts.push_back("RF-cal self-clear");
     if (o["blecore"] == "1")
@@ -209,11 +212,22 @@ bool SimUI::collect_cfg(RunCfg &cfg, std::string &err)
     cfg.chip = var_chip.get();
     cfg.key = var_key.get();
     cfg.rom_path = strip(o["rom_path"]);
+    cfg.rom_hle = o["rom_hle"] == "1";
+    if (cfg.rom_hle) {
+        if (cfg.chip != "ESP32" && cfg.chip != "ESP32-S3" && cfg.chip != "ESP8266") {
+            err = "ROM HLE acceleration is only supported on ESP8266, ESP32 and ESP32-S3.";
+            return false;
+        }
+        if (cfg.rom_path.empty()) {
+            err = "ROM HLE acceleration requires a silicon ROM image.";
+            return false;
+        }
+    }
     if (!strip(o["psram_mb"]).empty()) {
         long long mb=0;
         if(!parse_int(strip(o["psram_mb"]),10,mb) || (mb!=0 && mb!=2 && mb!=4 && mb!=8)
-            || (mb && cfg.chip!="ESP32")) {
-            err="External PSRAM requires ESP32 and a size of 0, 2, 4 or 8 MiB.";
+            || (mb && cfg.chip!="ESP32" && cfg.chip!="ESP32-S3")) {
+            err="External PSRAM requires ESP32 or ESP32-S3 and a size of 0, 2, 4 or 8 MiB.";
             return false;
         }
         cfg.psram_mb=(unsigned)mb;
@@ -222,8 +236,8 @@ bool SimUI::collect_cfg(RunCfg &cfg, std::string &err)
         long long mhz = 0;
         if (!parse_int(strip(o["xtal_mhz"]), 10, mhz)
             || (mhz != 26 && mhz != 40 && !(cfg.chip == "ESP8266" && mhz == 24))
-            || (cfg.chip != "ESP8266" && cfg.chip != "ESP32")) {
-            err = "Crystal frequency: ESP8266 supports 24, 26 or 40 MHz; ESP32 supports 26 or 40 MHz.";
+            || (cfg.chip != "ESP8266" && cfg.chip != "ESP32" && cfg.chip != "ESP32-S3")) {
+            err = "Crystal frequency: ESP8266 supports 24, 26 or 40 MHz; ESP32 and ESP32-S3 support 26 or 40 MHz.";
             return false;
         }
         cfg.xtal_mhz = (unsigned)mhz;
@@ -493,13 +507,60 @@ void SimUI::on_drop(const StrList &all)
     load_image(paths[0], true);
 }
 
+void SimUI::populate_adc_channels(const std::string &chip)
+{
+    if (!cmb_adc_ch)
+        return;
+    static const char *const beken_items[] = {"0 (VBAT)", "1 (P4)", "2 (P5)", "3 (P23)", "4 (P2)", "5 (P3)",
+                                              "6 (P12)", "7 (P13)", "P26", "P24", "P20", 0};
+    static const char *const esp32_items[] = {
+        "ADC1_CH0 (GPIO36)", "ADC1_CH1 (GPIO37)", "ADC1_CH2 (GPIO38)", "ADC1_CH3 (GPIO39)",
+        "ADC1_CH4 (GPIO32)", "ADC1_CH5 (GPIO33)", "ADC1_CH6 (GPIO34)", "ADC1_CH7 (GPIO35)",
+        "ADC2_CH0 (GPIO4)",  "ADC2_CH1 (GPIO0)",  "ADC2_CH2 (GPIO2)",  "ADC2_CH3 (GPIO15)",
+        "ADC2_CH4 (GPIO13)", "ADC2_CH5 (GPIO12)", "ADC2_CH6 (GPIO14)", "ADC2_CH7 (GPIO27)",
+        "ADC2_CH8 (GPIO25)", "ADC2_CH9 (GPIO26)", 0};
+    static const char *const esp32s3_items[] = {
+        "ADC1_CH0 (GPIO1)",  "ADC1_CH1 (GPIO2)",  "ADC1_CH2 (GPIO3)",  "ADC1_CH3 (GPIO4)",
+        "ADC1_CH4 (GPIO5)",  "ADC1_CH5 (GPIO6)",  "ADC1_CH6 (GPIO7)",  "ADC1_CH7 (GPIO8)",
+        "ADC1_CH8 (GPIO9)",  "ADC1_CH9 (GPIO10)",
+        "ADC2_CH0 (GPIO11)", "ADC2_CH1 (GPIO12)", "ADC2_CH2 (GPIO13)", "ADC2_CH3 (GPIO14)",
+        "ADC2_CH4 (GPIO15)", "ADC2_CH5 (GPIO16)", "ADC2_CH6 (GPIO17)", "ADC2_CH7 (GPIO18)",
+        "ADC2_CH8 (GPIO19)", "ADC2_CH9 (GPIO20)", 0};
+    static const char *const esp8266_items[] = {"TOUT (A0)", 0};
+    const char *const *items = chip == "ESP32-S3" ? esp32s3_items :
+        (chip == "ESP32" ? esp32_items : (chip == "ESP8266" ? esp8266_items : beken_items));
+    std::string prev = var_adc_ch.get();
+    SendMessageW(cmb_adc_ch, CB_RESETCONTENT, 0, 0);
+    bool keep = false;
+    for (int i = 0; items[i]; i++) {
+        SendMessageW(cmb_adc_ch, CB_ADDSTRING, 0, (LPARAM)widen(items[i]).c_str());
+        if (prev == items[i])
+            keep = true;
+    }
+    if (keep)
+        var_adc_ch.set(prev);
+    else if (chip == "ESP32-S3")
+        var_adc_ch.set("ADC1_CH0 (GPIO1)");
+    else if (chip == "ESP32")
+        var_adc_ch.set("ADC1_CH0 (GPIO36)");
+    else if (chip == "ESP8266")
+        var_adc_ch.set("TOUT (A0)");
+    else
+        var_adc_ch.set("3 (P23)");
+}
+
 void SimUI::chip_changed()
 {
-    if (var_chip.get() == "ESP32" || var_chip.get() == "ESP8266") {
+    const std::string chip = var_chip.get();
+    populate_adc_channels(chip);
+    if (chip == "ESP32" || chip == "ESP32-S3" || chip == "ESP8266") {
         var_key.set("(none)");
         set_option_bool("wifi", false);
         set_option_bool("blecore", false);
         set_option_bool("xvr_selfclear", false);
+    } else {
+        set_option_bool("rom_hle", false);
+        adc_voltage_overrides.clear();
     }
 }
 
@@ -1171,6 +1232,15 @@ void SimUI::apply_energy_meter()
     var_state.set(strf("Energy meter set to %.1f V, %.2f A, %.1f W", v, a, w));
 }
 
+static std::string esp_adc_key_label(const std::string &chip, int key)
+{
+    if (chip == "ESP8266")
+        return "TOUT";
+    unsigned unit = (unsigned)(key / 16 + 1), ch = (unsigned)(key % 16);
+    int pin = esp::adc_pin(chip == "ESP32-S3" ? esp::CHIP_ESP32S3 : esp::CHIP_ESP32, unit, ch);
+    return pin >= 0 ? strf("ADC%u_CH%u(GPIO%d)", unit, ch, pin) : strf("ADC%u_CH%u", unit, ch);
+}
+
 void SimUI::apply_adc_input()
 {
     std::string ch_s = strip(var_adc_ch.get());
@@ -1181,8 +1251,41 @@ void SimUI::apply_adc_input()
     }
     std::string val_raw = strip(var_adc_val.get());
     std::string chip = (emu && !emu->chip_name().empty()) ? emu->chip_name() : var_chip.get();
-    int ch = 0, raw = 0;
     std::string err;
+    if (chip == "ESP32" || chip == "ESP32-S3" || chip == "ESP8266") {
+        StrList specs(1, ch_raw + ":" + val_raw);
+        std::map<int, int> raw_map, mv_map;
+        esp::Chip ec = chip == "ESP32-S3" ? esp::CHIP_ESP32S3 :
+                       (chip == "ESP32" ? esp::CHIP_ESP32 : esp::CHIP_ESP8266);
+        if (!esp::parse_adc_inputs(specs, ec, raw_map, mv_map, &err)) {
+            var_state.set("Invalid ADC input: " + err);
+            return;
+        }
+        std::string status_msg;
+        if (!mv_map.empty()) {
+            int key = mv_map.begin()->first, mv = mv_map.begin()->second;
+            adc_overrides.erase(key);
+            adc_voltage_overrides[key] = mv;
+            if (emu && emu->has_adc_input())
+                emu->set_adc_voltage(key, mv);
+            status_msg = strf("ADC %s set to %d mV (%.3fV)", esp_adc_key_label(chip, key).c_str(), mv, mv / 1000.0);
+        } else if (!raw_map.empty()) {
+            int key = raw_map.begin()->first, raw = raw_map.begin()->second;
+            adc_voltage_overrides.erase(key);
+            adc_overrides[key] = raw;
+            if (emu && emu->has_adc_input())
+                emu->set_adc_input(key, raw);
+            status_msg = strf("ADC %s set to %d (0x%03X)", esp_adc_key_label(chip, key).c_str(), raw, raw);
+        }
+        periph_key_valid = false;
+        if (emu)
+            refresh_periph();
+        else
+            refresh_static_periph();
+        var_state.set(status_msg);
+        return;
+    }
+    int ch = 0, raw = 0;
     if (!periph::parse_adc_spec(ch_raw + ":" + val_raw, chip, ch, raw, &err)) {
         var_state.set("Invalid ADC input: " + err);
         return;
@@ -1201,11 +1304,20 @@ void SimUI::apply_adc_input()
 
 void SimUI::update_adc_widget(const periph::AdcInfo *adc)
 {
+    std::string chip = (emu && !emu->chip_name().empty()) ? emu->chip_name() : var_chip.get();
+    if (chip == "ESP32" || chip == "ESP32-S3" || chip == "ESP8266") {
+        StrList items;
+        for (std::map<int, int>::const_iterator it = adc_overrides.begin(); it != adc_overrides.end(); ++it)
+            items.push_back(strf("%s=%d", esp_adc_key_label(chip, it->first).c_str(), it->second));
+        for (std::map<int, int>::const_iterator it = adc_voltage_overrides.begin(); it != adc_voltage_overrides.end(); ++it)
+            items.push_back(strf("%s=%dmV", esp_adc_key_label(chip, it->first).c_str(), it->second));
+        var_adc.set(items.empty() ? std::string("ADC: idle (set raw code or mV)") : "ADC: " + join(items, ", "));
+        return;
+    }
     if (adc && !adc->summary.empty()) {
         var_adc.set(adc->summary);
         return;
     }
-    std::string chip = (emu && !emu->chip_name().empty()) ? emu->chip_name() : var_chip.get();
     periph::AdcInfo info = periph::describe_adc(-1, 0, 0, 0, &adc_overrides, -1, chip);
     var_adc.set(info.summary);
 }
@@ -1310,9 +1422,13 @@ void SimUI::refresh_periph()
     key += strf("|adc%d/%d/%d/%d|", st.saradc_channel, st.saradc_last_raw, st.saradc_conversions, st.saradc_reads);
     for (std::map<int, int>::iterator it = st.adc_samples.begin(); it != st.adc_samples.end(); ++it)
         key += strf("as%d=%d,", it->first, it->second);
+    const std::string esp_pwm = emu->pwm_summary();
+    key += "|epwm:" + esp_pwm + "|";
     const std::map<int, int> &adc_in = st.adc_inputs.empty() ? adc_overrides : st.adc_inputs;
     for (std::map<int, int>::const_iterator it = adc_in.begin(); it != adc_in.end(); ++it)
         key += strf("ai%d=%d,", it->first, it->second);
+    for (std::map<int, int>::const_iterator it = adc_voltage_overrides.begin(); it != adc_voltage_overrides.end(); ++it)
+        key += strf("av%d=%d,", it->first, it->second);
     if (periph_key_valid && key == periph_key) {
         update_gpio_control();
         update_sleep_controls();
@@ -1337,7 +1453,7 @@ void SimUI::refresh_periph()
             chip = emu->chip_name();
     }
     periph::DecodedState data;
-    if (chip == "ESP32" || chip == "ESP8266") {
+    if (chip == "ESP32" || chip == "ESP32-S3" || chip == "ESP8266") {
         data.present = !st.gpio_cfg.empty();
         data.raw = st.gpio_cfg;
         for (std::map<int, u32>::const_iterator i = st.gpio_cfg.begin(); i != st.gpio_cfg.end(); ++i) {
@@ -1359,7 +1475,7 @@ void SimUI::refresh_periph()
     if (!data.present && !(in_sleep && !wake_pins.empty())) {
         SendMessageW(tree.hwnd, WM_SETREDRAW, TRUE, 0);
         InvalidateRect(tree.hwnd, 0, TRUE);
-        var_pwm.set("firmware has not touched GPIO or PWM yet");
+        var_pwm.set(!esp_pwm.empty() ? esp_pwm : std::string("firmware has not touched GPIO or PWM yet"));
         periph::DecodedState info = periph::describe_peripherals(pairs, mv, st.saradc_channel, st.saradc_conversions,
                                                                  st.saradc_reads, &st.adc_samples, st.saradc_last_raw,
                                                                  &adc_in, chip);
@@ -1444,7 +1560,9 @@ void SimUI::refresh_periph()
             pl.push_back(strf("%d", data.pwm_pins[i]));
         pins_s = "[" + join(pl, ", ") + "]";
     }
-    if (!data.pwm_channels.empty()) {
+    if (chip == "ESP32" || chip == "ESP32-S3" || chip == "ESP8266") {
+        var_pwm.set(!esp_pwm.empty() ? esp_pwm : std::string("PWM: no active LEDC channels"));
+    } else if (!data.pwm_channels.empty()) {
         StrList cl;
         for (size_t i = 0; i < data.pwm_channels.size(); i++) {
             const periph::PwmChan &c = data.pwm_channels[i];
@@ -1650,7 +1768,7 @@ void SimUI::on_run_real()
     }
     run_tuya_config = tuya_config;
     run_image = path;
-    bool esp = cfg.chip == "ESP32" || cfg.chip == "ESP8266";
+    bool esp = cfg.chip == "ESP32" || cfg.chip == "ESP32-S3" || cfg.chip == "ESP8266";
     set_window_text(grp_u1, esp ? "UART0 - command console / firmware log" : "UART1 - MCU link / command console");
     set_window_text(grp_u2, esp ? "UART1 / UART2 - additional serial output" : "UART2 - firmware debug log");
     set_window_text(grp_send, esp ? "send to UART0" : "send to UART1");
@@ -1672,6 +1790,7 @@ void SimUI::on_run_real()
     cfg.sel_pin = mi.meter.present ? mi.meter.cf_pin >= 0 || mi.meter.cf1_pin >= 0 || mi.meter.sel_pin >= 0 ? mi.meter.sel_pin : -1 : -1;
     cfg.sel_lv = mi.meter.present ? mi.meter.sel_lv : 1;
     cfg.adc_inputs = adc_overrides;
+    cfg.adc_voltage_inputs = adc_voltage_overrides;
     /* Private cloud credentials only for the offline TLS peer; a real-cloud
      * run is a transparent relay and gets no copy. */
     if (cfg.net_out) {
@@ -1742,6 +1861,7 @@ void SimUI::worker(const std::string &path, const RunCfg &cfg)
     BuildOptions opt;
     opt.chip = cfg.chip;
     opt.rom_path = cfg.rom_path;
+    opt.rom_hle = cfg.rom_hle;
     opt.xtal_mhz = cfg.xtal_mhz;
     opt.psram_mb = cfg.psram_mb;
     opt.with_boot = cfg.boot;
@@ -1754,6 +1874,7 @@ void SimUI::worker(const std::string &path, const RunCfg &cfg)
     opt.ble_core = cfg.blecore ? 1 : -1;
     opt.wifi = cfg.wifi;
     opt.adc_inputs = cfg.adc_inputs;
+    opt.adc_voltage_inputs = cfg.adc_voltage_inputs;
     if (cfg.has_uart1_rx && !cfg.uart1_rx.empty())
         opt.uart1_rx = cfg.uart1_rx;
     e = hooks.build ? hooks.build(this, path, opt, cfg.key, err, hooks.build_ctx)

@@ -66,6 +66,19 @@ public:
     ~WifiPeer();
 
     void on_device_tx(const Bytes &frame);
+    /* MAC ACK eligibility is independent of upper-layer acceptance: only
+     * complete unicast frames addressed to this peer can be acknowledged. */
+    bool acknowledges(const Bytes &frame) const;
+    unsigned channel() const;
+    bool connected() const;
+    /* Enable actual CCMP air frames before traffic starts. The default keeps
+     * the legacy Beken adapter's already-decrypted frame contract. */
+    bool set_air_encryption(bool enabled);
+    /* Configure the AP's group cipher before traffic. Pairwise remains CCMP;
+     * station mode always follows the associated AP's advertised group cipher. */
+    bool set_ap_group_tkip(bool enabled);
+    u64 encrypted_tx() const;
+    u64 encrypted_rx() const;
     void tick(u64 insns = 0);
     void close();
     void device_reset(bool have_now, u64 now_us);

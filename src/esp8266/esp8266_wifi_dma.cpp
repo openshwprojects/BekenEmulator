@@ -1,6 +1,8 @@
 #include "esp8266/esp8266_wifi_dma.h"
 #include "esp8266/esp8266_wdev.h"
 #include "esp/esp_state.h"
+#include "esp/esp_wifi_frame.h"
+#include "esp/esp_wifi_crypto.h"
 namespace {
 const u32 TX_START=1u<<18,TX_COMPLETE=1u<<19,TX_EVENTS=TX_START|TX_COMPLETE;
 const u32 MASK=0x3ff20c18;
@@ -19,39 +21,14 @@ bool ram_address(u32 address,unsigned length)
     return address>=0x3ffe0000 && u64(address)+length<=0x40000000ull;
 }
 unsigned queue_index(u32 address){return (0x3ff20dc4-address)/24;}
-unsigned airtime_us(unsigned rate,unsigned length)
-{
-    /* SDK FIXED_RATE defines the OFDM hardware codes8..15. IEEE802.11
-     * legacy OFDM includes16 service bits,6 tail bits,4us symbols and the
-     * 2.4GHz6us signal extension. CCK codes0..3/5..7 select long/short PLCP. */
-    static const unsigned ofdm[]={48,24,12,6,54,36,18,9};
-    static const unsigned cck_twice[]={2,4,11,22};
-    const unsigned bits=(length+4)*8; // hardware-generated FCS
-    if(rate>=8) {
-        const unsigned per_symbol=ofdm[rate-8]*4;
-        return 26+4*((16+bits+6+per_symbol-1)/per_symbol);
-    }
-    const unsigned twice=cck_twice[rate&3];
-    return (rate>=4?96:192)+(bits*2+twice-1)/twice;
-}
-u32 crc32(const Bytes &bytes)
-{
-    u32 crc=0xffffffffu;
-    for(size_t i=0;i<bytes.size();++i) {
-        crc^=u8(bytes[i]);
-        for(unsigned bit=0;bit<8;++bit)crc=(crc>>1)^((crc&1)?0xedb88320u:0);
-    }
-    return ~crc;
-}
-void append_word(Bytes &bytes,u32 value)
-{
-    for(unsigned byte=0;byte<4;++byte)bytes+=char(value>>(byte*8));
-}
+using esp_wifi_frame::airtime_us;
+using esp_wifi_frame::append_word;
 bool comparator(const Esp8266WifiDma::Registers &regs,u32 address,u32 mask,
-                const Bytes &frame,unsigned offset)
+                const Bytes &frame,unsigned offset,bool broadcast=false)
 {
     const u32 high=reg(regs,mask+4);
     if(!(high&0x10000))return false;
+    if(broadcast)return true;
     for(unsigned i=0;i<6;++i) {
         const unsigned shift=(i&3)*8;
         const u32 target=reg(regs,address+(i&4)),bits=reg(regs,mask+(i&4));
@@ -103,7 +80,7 @@ bool Esp8266WifiDma::capture(const Registers &regs,unsigned queue,u32 control,
 {
     const u32 base=0x3ff20dc0-24*queue,phy=reg(regs,base+8);
     const unsigned length=phy&4095,policy=(control>>24)&7;
-    if(length<10)return fail(error,"Wi-Fi TX frame is shorter than its MAC header");
+    if(length<14)return fail(error,"Wi-Fi TX frame is shorter than its MAC header and FCS");
     if(phy&(1u<<24))return fail(error,"unsupported HT Wi-Fi TX modulation");
     if(policy>1 || (control&0x18000000u))return fail(error,"unsupported protected or block-ACK Wi-Fi TX exchange");
     pending=Pending();pending.frame.queue=queue;pending.frame.rate=(phy>>12)&15;
@@ -145,14 +122,25 @@ bool Esp8266WifiDma::capture(const Registers &regs,unsigned queue,u32 control,
         if((flags&0x40000000u) || !next)return fail(error,"Wi-Fi TX descriptor chain ends before the frame");
         descriptor=next;
     }
+    /* NONOSSDK3.0.5 ppProcTxSecFrame includes four reserved FCS bytes in
+     * both the final descriptor length and PHY length. The MAC replaces
+     * those bytes with its CRC; the air interface carries MAC bytes only.
+     * Validate the complete DMA chain first, including the reservation. */
+    pending.frame.bytes.resize(length-4);
     if((u8(pending.frame.bytes[0])&3)!=0)return fail(error,"unsupported Wi-Fi MAC protocol version");
-    if(u8(pending.frame.bytes[1])&0x40)return fail(error,"encrypted Wi-Fi TX exchange is not implemented");
+    if(u8(pending.frame.bytes[1])&0x40) {
+        unsigned iface=0;
+        if(!esp_wifi_crypto::transmit_interface(regs,esp_wifi_crypto::ESP8266,pending.frame.bytes,iface))
+            return fail(error,"ESP8266 protected TX transmitter does not match an enabled MAC interface");
+        if(!esp_wifi_crypto::encrypt(regs,esp_wifi_crypto::ESP8266,iface,
+            pending.frame.bytes,pending.frame.bytes,error))return false;
+    }
     const unsigned type=(u8(pending.frame.bytes[0])>>2)&3,subtype=u8(pending.frame.bytes[0])>>4;
     const bool no_response=type==1 && (subtype==12 || subtype==13); // CTS and ACK
     pending.frame.ack_requested=policy==1 && !(u8(pending.frame.bytes[4])&1) && !no_response;
     const unsigned slot=pending.frame.rate<8?20:9;
     pending.backoff_ticks=u64((reg(regs,base)>>12)&1023)*slot*80;
-    pending.airtime_ticks=u64(airtime_us(pending.frame.rate,length))*80;
+    pending.airtime_ticks=u64(airtime_us(pending.frame.rate,length-4))*80;
     pending.ack_ticks=u64(10+airtime_us(pending.frame.rate<8?0:11,10))*80;
     return true;
 }
@@ -300,31 +288,56 @@ Esp8266WifiDma::ReceiveResult Esp8266WifiDma::prepare_receive(const Registers &r
                                   const Bytes &frame,const RxInfo &info,std::string *error)
 {
     const unsigned fc=u8(frame[0]),direction=u8(frame[1])&3,type=(fc>>2)&3,subtype=fc>>4;
-    if((fc&3) || type==3 || (u8(frame[1])&0x40) || direction==3 ||
+    if((fc&3) || type==3 || direction==3 ||
        (type==1 && subtype<10)) {
-        fail(error,"unsupported encrypted, aggregate or nonlegacy Wi-Fi RX frame");return RX_INVALID;
+        fail(error,"unsupported aggregate or nonlegacy Wi-Fi RX frame");return RX_INVALID;
     }
     const unsigned header=type==1?((subtype==12 || subtype==13)?10:16):
         (type==2 && (subtype&8)?26:24);
     if(frame.size()<header){fail(error,"Wi-Fi RX frame is shorter than its MAC header");return RX_INVALID;}
+    if(u8(frame[1])&0x40) {
+        if(!esp_wifi_crypto::valid_protected_frame(frame)) {
+            fail(error,"invalid ESP8266 Wi-Fi protected RX header");return RX_INVALID;
+        }
+    }
     if(type==2 && (subtype&8) && ((u8(frame[24])&0x80) || (u8(frame[1])&0x80))) {
         fail(error,"Wi-Fi RX A-MSDU and HT-control formats are unsupported");return RX_INVALID;
     }
     const unsigned bssid=direction==1?4:direction==2?10:16;
+    /* The broadcast BSSID belongs to every enabled BSS filter. The SDK
+     * programs exact masks for the AP address and routes management frames
+     * using BSSID1; a broadcast probe otherwise gets misrouted to STA when
+     * its separate BSSID0 comparator contains the broadcast address.
+     * DA is still an ordinary address comparison, and disabling a BSSID
+     * comparator must suppress its match even for a broadcast request. */
+    bool broadcast_bssid=type!=1;
+    for(unsigned i=0;broadcast_bssid && i<6;++i)
+        broadcast_bssid=u8(frame[bssid+i])==0xff;
     u32 matches=0;
     for(unsigned iface=0;iface<2;++iface) {
         if(comparator(regs,0x3ff20c48+iface*8,0x3ff20c58+iface*8,frame,4))matches|=1u<<(28+iface);
-        if(type!=1 && comparator(regs,0x3ff20c28+iface*8,0x3ff20c38+iface*8,frame,bssid))matches|=1u<<(30+iface);
+        if(type!=1 && comparator(regs,0x3ff20c28+iface*8,0x3ff20c38+iface*8,frame,bssid,broadcast_bssid))matches|=1u<<(30+iface);
     }
     /* This bounded model supports explicit comparator matches. It does not
      * invent disabled-comparator wildcard or promiscuous-policy behavior. */
     if(!matches)return RX_FILTERED;
+    Bytes decrypted;
+    const Bytes *data=&frame;
+    if(u8(frame[1])&0x40) {
+        const unsigned iface=(matches&(1u<<29))?1:(matches&(1u<<28))?0:
+            (matches&(1u<<31))?1:0;
+        esp_wifi_crypto::Failure failure;
+        if(!esp_wifi_crypto::decrypt(regs,esp_wifi_crypto::ESP8266,iface,frame,decrypted,error,&failure))
+            return failure==esp_wifi_crypto::UNSUPPORTED || failure==esp_wifi_crypto::INVALID_HEADER?
+                RX_INVALID:RX_FILTERED;
+        data=&decrypted;
+    }
     Bytes payload;
     append_word(payload,u32(u8(info.rssi_dbm+96))|(info.rate<<8)|
         ((u8(frame[4])&1)?1u<<12:0)|(u32(frame.size()+4)<<16)|matches);
     append_word(payload,0); // legacy PHY, no HT or aggregation metadata
     append_word(payload,(info.channel<<16)|(u32(u8(info.noise_floor_dbm))<<24));
-    payload+=frame;append_word(payload,crc32(frame));
+    payload+=*data;append_word(payload,esp_wifi_frame::fcs(frame));
 
     std::vector<RxPiece> pieces;
     std::set<u32> visited;

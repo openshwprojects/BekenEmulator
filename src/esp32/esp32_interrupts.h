@@ -37,6 +37,9 @@ private:
     bool sources_[2][69];
     u8 group_modes_[2][4];
     u32 enabled_[2], raw_[2], previous_edges_[2];
+    u64 observed_ticks_, synchronized_ticks_, next_update_ticks_;
+    void synchronize(u64 apb_ticks);
+    void schedule_update(u64 apb_ticks);
     void update_sources();
     void update_legacy_sources(unsigned events);
     void route();

@@ -670,7 +670,7 @@ public:
     Bytes unacked; u32 unacked_seq;
     Bytes send_buf;
     u64 last_send_us, last_activity_us, opened_us;
-    Bytes captured; bool described;
+    Bytes captured; bool described, capture_truncated;
     Bytes rx_buf;
     std::string proto;      /* "" | http | mqtt | tls | raw */
     bool answered;
@@ -707,4 +707,5 @@ public:
 
 } /* namespace netstack (reopened after method bodies include NetStack) */
 
+#include "netstack_http.h"
 #include "netstack_impl.h"

@@ -21,6 +21,7 @@ void EspMachine::reset_clocked_devices()
 
 void EspMachine::advance_clocked_devices()
 {
+    if(clocked_devices_.empty())return;
     const u64 now=elapsed_us();
     for(size_t i=0;i<clocked_devices_.size();++i) {
         u64 deadline;
@@ -32,6 +33,14 @@ void EspMachine::advance_clocked_devices()
 bool EspMachine::cycles_to_clocked_device(u64 &cycles) const
 {
     bool found=false;u64 earliest=0;
+    if(chip_==esp::CHIP_ESP32 && wifi_tx_.next_event(earliest))found=true;
+    if(bluetooth_event_us_!=~u64(0) && (!found || bluetooth_event_us_<earliest)) {
+        earliest=bluetooth_event_us_;found=true;
+    }
+    const u64 ble_event=ble_tx_.next_event();
+    if(ble_event!=~u64(0) && (!found || ble_event<earliest)) {
+        earliest=ble_event;found=true;
+    }
     for(size_t i=0;i<clocked_devices_.size();++i) {
         u64 deadline;
         if(clocked_devices_[i]->next_event_us(deadline) && (!found || deadline<earliest)) {

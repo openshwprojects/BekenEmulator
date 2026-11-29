@@ -1,5 +1,6 @@
 #include "esp32/esp32_rtc_io.h"
 #include "esp/esp_state.h"
+#include "esp/esp_gpio.h"
 
 namespace {
 const u32 BASE=0x3ff48400;
@@ -46,11 +47,30 @@ const Descriptor pin[]={
 const unsigned hold_shift[]={31,30,29,28,31,30,29,29,29,24,31,31,31,31,31,31,31,31};
 const unsigned force_shift[]={4,5,6,7,0,1,2,3,17,16,8,9,10,11,12,13,14,15};
 const u32 FORCE=0x3ff480c8,VALID=esp_state::RTC_IO,CONFIG=esp_state::RTC_IO+4,DRIVE=esp_state::RTC_IO+0x4c;
+const u32 DIG_HOLD=BASE+0x74,DIG_VALID=esp_state::RTC_IO+0x100;
+const u32 DIG_CONFIG=DIG_VALID+4,DIG_DRIVE=DIG_CONFIG+17*4;
+/* RTC_IO_DIG_PAD_HOLD uses package pad order, not GPIO numbers. Bit13 is
+ * the unbonded GPIO20 pad on classic ESP32. RTC-capable pads use HOLD above. */
+const unsigned digital_pin[]={3,1,6,7,8,9,10,11,5,16,17,18,19,20,21,22,23};
+
+void update_digital_holds(std::map<u32,u32> &registers,u32 value,const u64 *drive)
+{
+    const u32 valid=stored(registers,DIG_VALID);
+    for(unsigned i=0;i<17;++i) {
+        const unsigned gpio=digital_pin[i];const u32 bit=1u<<i;
+        if(!(value&bit) || (valid&bit) || !esp_gpio::valid_pin(esp::CHIP_ESP32,gpio))continue;
+        registers[DIG_CONFIG+i*4]=stored(registers,esp_gpio::mux_address(esp::CHIP_ESP32,gpio));
+        const u32 output=drive?unsigned(drive[0]>>gpio):stored(registers,0x3ff44004)>>gpio;
+        const u32 enable=drive?unsigned(drive[1]>>gpio):stored(registers,0x3ff44020)>>gpio;
+        registers[DIG_DRIVE+i*4]=(output&1)|((enable&1)<<1)|(stored(registers,0x3ff44088+gpio*4)&4);
+    }
+    registers[DIG_VALID]=value&0x1dfff;
+}
 
 /* Capture before the register write so a hold edge latches the existing pad.
  * Later writes remain visible in registers, but do not alter the held pad.
  * HOLD and HOLD_FORCE are independent reasons to retain the same snapshot. */
-void update_holds(std::map<u32,u32> &registers,u32 address,u32 value)
+void update_holds(std::map<u32,u32> &registers,u32 address,u32 value,const u64 *digital_drive)
 {
     u32 valid=stored(registers,VALID);
     for(unsigned i=0;i<18;++i) {
@@ -70,6 +90,9 @@ void update_holds(std::map<u32,u32> &registers,u32 address,u32 value)
             registers[DRIVE+i*4]=((stored(registers,output)>>shift)&1) |
                 (p.gpio<34?((stored(registers,enable)>>shift)&1)<<1:0) |
                 (stored(registers,mode)&4);
+            if(!selected && digital_drive)registers[DRIVE+i*4]=
+                unsigned((digital_drive[0]>>p.gpio)&1) |
+                unsigned((digital_drive[1]>>p.gpio)&1)<<1 | (stored(registers,mode)&4);
             valid|=bit;
         } else if(!held)valid&=~bit;
     }
@@ -80,7 +103,8 @@ void update_holds(std::map<u32,u32> &registers,u32 address,u32 value)
 namespace esp32_rtc_io {
 unsigned gpio(unsigned channel){return channel<18?pin[channel].gpio:40;}
 bool retained_state_register(u32 address)
-{return !(address&3) && address>=VALID && address<DRIVE+18*4;}
+{return !(address&3) && ((address>=VALID && address<DRIVE+18*4) ||
+    (address>=DIG_VALID && address<DIG_DRIVE+17*4));}
 
 bool pad(const std::map<u32,u32> &registers,unsigned gpio,Pad &result)
 {
@@ -94,13 +118,21 @@ bool pad(const std::map<u32,u32> &registers,unsigned gpio,Pad &result)
         result.input_enabled=(value&(1u<<p.input))!=0;
         result.pullup=p.pull && (value&(1u<<p.pull));return true;
     }
+    const u32 valid=stored(registers,DIG_VALID);
+    if(valid)for(unsigned i=0;i<17;++i)if(digital_pin[i]==gpio && (valid&(1u<<i))) {
+        const u32 config=stored(registers,DIG_CONFIG+i*4),drive=stored(registers,DIG_DRIVE+i*4);
+        result.channel=40;result.selected=false;result.held=true;
+        result.input_enabled=(config&0x200)!=0;result.pullup=(config&0x100)!=0;
+        result.output=(drive&1)!=0;result.enabled=(drive&2)!=0;result.opendrain=(drive&4)!=0;
+        return true;
+    }
     return false;
 }
 
 Result read(const std::map<u32,u32> &registers,u32 address,u32 inputs,u32 &value)
 {
     if(address&3)return UNHANDLED;
-    if(address==FORCE){value=stored(registers,address);return OK;}
+    if(address==FORCE || address==DIG_HOLD){value=stored(registers,address);return OK;}
     const Register *r=find(address);
     if(r){value=stored(registers,address,r->reset);return OK;}
     const u32 offset=address-BASE;
@@ -117,17 +149,18 @@ Result read(const std::map<u32,u32> &registers,u32 address,u32 inputs,u32 &value
     return UNHANDLED;
 }
 
-Result write(std::map<u32,u32> &registers,u32 address,u32 value,std::string &error)
+Result write(std::map<u32,u32> &registers,u32 address,u32 value,std::string &error,const u64 *digital_drive)
 {
     if(address&3)return UNHANDLED;
-    if(address==FORCE){update_holds(registers,address,value);registers[address]=value&0x3ffff;return OK;}
+    if(address==DIG_HOLD){update_digital_holds(registers,value,digital_drive);registers[address]=value;return OK;}
+    if(address==FORCE){update_holds(registers,address,value,digital_drive);registers[address]=value&0x3ffff;return OK;}
     const Register *r=find(address);
     if(r) {
         if(value&r->unsupported){error="ESP32 RTC analog pad operation is not implemented";return ERROR;}
         for(unsigned i=0;i<18;++i)if(BASE+pin[i].offset==address && (value&(1u<<pin[i].mux)) && ((value>>pin[i].func)&3)) {
             error="ESP32 RTC pad alternate function is not implemented";return ERROR;
         }
-        update_holds(registers,address,value);registers[address]=value&r->mask;return OK;
+        update_holds(registers,address,value,digital_drive);registers[address]=value&r->mask;return OK;
     }
     const u32 offset=address-BASE;
     if(offset<=0x14) {

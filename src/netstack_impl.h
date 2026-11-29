@@ -252,7 +252,7 @@ static void hostio_thread(void *arg) { ((HostIO *)arg)->run(); }
 TcpConn::TcpConn(NetStack *st, const Bytes &lip_, int lport_, const Bytes &rip_, int rport_, const std::string &kind_)
     : stack(st), id(0), lip(lip_), rip(rip_), lport(lport_), rport(rport_), kind(kind_), state("CLOSED"),
       rcv_nxt(0), peer_window(4096), unacked_seq(0), last_send_us(0), last_activity_us(0), opened_us(0),
-      described(false), answered(false), tls(0), fin_sent(false), fin_rcvd(false), close_after_flush(false),
+      described(false), capture_truncated(false), answered(false), tls(0), fin_sent(false), fin_rcvd(false), close_after_flush(false),
       sock(BK_BAD_SOCK), host_closed(false), shutdown_pending(false), close_pending(false), syn_tries(0) {
     static u64 next_id = 1;
     id = next_id++;
@@ -347,7 +347,13 @@ void TcpConn::on_segment(u32 seq, u32 ack, u8 flags, int window, const Bytes &pa
     }
 }
 void TcpConn::deliver(const Bytes &data, u64 now_us) {
-    if (kind == "client") { if (captured.size() < 65536) captured += data; return; }
+    if (kind == "client") {
+        const size_t capacity=captured.size()<65536?65536-captured.size():0;
+        const size_t count=std::min(capacity,data.size());
+        captured.append(data,0,count);
+        if(count<data.size())capture_truncated=true;
+        return;
+    }
     if (kind == "capture") {
         if ((int)captured.size() < CAPTURE_LIMIT) captured += data;
         if (!described && captured.size() >= 5) {

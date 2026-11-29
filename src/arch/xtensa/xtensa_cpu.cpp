@@ -52,7 +52,10 @@ struct FloatEnvironment {
 };
 }
 
-XtensaCpu::XtensaCpu(XtensaBus &bus, bool windowed) : bus_(bus), windowed_(windowed), processor_id_(windowed?0xcdcd:0) { reset(0); }
+XtensaCpu::XtensaCpu(XtensaBus &bus, bool windowed)
+    : bus_(bus), windowed_(windowed), processor_id_(windowed?0xcdcd:0),
+      config_id0_(windowed ? 0xc2bcfffeu : 0xc28cdafau),
+      config_id1_(windowed ? 0x1cc5fe96u : 0x1082b6f6u) { reset(0); }
 
 void XtensaCpu::reset(u32 pc) {
     memset(ar_, 0, sizeof(ar_));
@@ -66,9 +69,9 @@ void XtensaCpu::reset(u32 pc) {
     sr_[XT_SR_WINDOWSTART] = 1;
     sr_[XT_SR_PS] = windowed_ ? PS_WOE : 0;
     sr_[XT_SR_VECBASE] = 0x40000000;
-    /* Fixed IDs from Espressif's LX106/LX6 core-isa configuration headers. */
-    sr_[176] = windowed_ ? 0xc2bcfffeu : 0xc28cdafau;
-    sr_[208] = windowed_ ? 0x1cc5fe96u : 0x1082b6f6u;
+    /* Fixed IDs from Espressif's LX106/LX6/LX7 core-isa configuration headers. */
+    sr_[176] = config_id0_;
+    sr_[208] = config_id1_;
     sr_[XT_SR_PRID] = processor_id_;
 }
 
@@ -223,6 +226,7 @@ void XtensaCpu::set_irq(unsigned index, bool active) {
 bool XtensaCpu::service_interrupts() {
     const unsigned nmi = windowed_ ? 7 : 3;
     const u32 pending = sr_[XT_SR_INTERRUPT] & sr_[XT_SR_INTENABLE];
+    if(!pending && !(sr_[XT_SR_INTERRUPT]&(1u<<14)))return false;
     unsigned level = 0;
     if (sr_[XT_SR_INTERRUPT] & (1u << 14)) level = nmi;
     else if (windowed_) {
@@ -333,21 +337,25 @@ XtensaResult XtensaCpu::retw(u32 &next) {
     return XTENSA_OK;
 }
 
+bool XtensaBus::fetch_instruction(u32 address,u32 &opcode,unsigned &length,u32 &fault)
+{
+    opcode=0;length=2;
+    for(unsigned i=0;i<length;++i) {
+        u32 byte;
+        if(!read(address+i,1,byte,true)) { fault=address+i;return false; }
+        opcode|=byte<<(8*i);
+        if(!i)length=(byte&15)>=8?2:3;
+    }
+    return true;
+}
+
 XtensaResult XtensaCpu::step() {
     service_interrupts();
     if (waiting_) return XTENSA_WAIT;
-    u32 a, b, c = 0;
     instruction_ = 0;
     if (!access_permitted(pc_,true,false)) return XTENSA_EXCEPTION;
-    if (!bus_.read(pc_, 1, a, true)) { fault_address_ = pc_; return XTENSA_MEMORY_FAULT; }
-    instruction_ = a;
-    if (!bus_.read(pc_ + 1, 1, b, true)) { fault_address_ = pc_ + 1; return XTENSA_MEMORY_FAULT; }
-    instruction_ |= b << 8;
-    const unsigned length = (a & 15) >= 8 ? 2 : 3;
-    if (length == 3) {
-        if (!bus_.read(pc_ + 2, 1, c, true)) { fault_address_ = pc_ + 2; return XTENSA_MEMORY_FAULT; }
-        instruction_ |= c << 16;
-    }
+    unsigned length;
+    if(!bus_.fetch_instruction(pc_,instruction_,length,fault_address_))return XTENSA_MEMORY_FAULT;
     u32 next = pc_ + length;
     bool jump = false;
     const XtensaResult result = execute(instruction_, length, next, jump);
