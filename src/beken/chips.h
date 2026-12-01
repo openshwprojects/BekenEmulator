@@ -41,6 +41,9 @@ struct Chip {
     bool usb_plug_wake;         /* SCTRL_USB_PLUG_WAKEUP reports 5V present */
     bool timer0_2_periods;      /* timer v1 whose 26 MHz group (Timers 0-2) counts to
                                  * its programmed periods */
+    int cpu_speed;              /* how many times the model's clock the CPU runs:
+                                 * an executed instruction counts 1/cpu_speed of
+                                 * its device units (BekenEmulator::insn_units) */
 
     int app_only_cpu() const
     {
