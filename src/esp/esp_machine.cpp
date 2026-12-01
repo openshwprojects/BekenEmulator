@@ -87,7 +87,7 @@ enum RomOp {
     ROM_EXTEND_SF_DF, ROM_TRUNC_DF_SF, ROM_ADD_DF, ROM_SUB_DF, ROM_MUL_DF, ROM_DIV_DF,
     ROM_MUL_DI, ROM_DIV_DI, ROM_UDIV_DI, ROM_UMOD_DI,
     ROM_SMOD, ROM_CLZSI2, ROM_ASHLDI3, ROM_ASHRDI3, ROM_LSHRDI3,
-    ROM_MD5_INIT, ROM_MD5_UPDATE, ROM_MD5_FINAL, ROM_8266_CRYPTO, ROM_8266_CIPHER,
+    ROM_MD5_INIT, ROM_MD5_UPDATE, ROM_MD5_FINAL, ROM_8266_CRYPTO, ROM_8266_CIPHER, ROM_UART_PUTC1,
     ROM_SHA_ENABLE, ROM_SHA_DISABLE,
     ROM_CRC32_LE, ROM_CRC32_BE,
     ROM_LLDESC_BUILD_CHAIN, ROM_LLDESC_SET_OWNER, ROM_LLDESC_NUM2LINK,
@@ -157,6 +157,8 @@ const RomEntry esp8266_rom[] = {
     {0x40002a98,ROM_STRNCPY},{0x4000c0a0,ROM_STRNCPY},
     {0x40003b30,ROM_PUTC},{0x40002be8,ROM_PUTC},
     {0x40001da0,ROM_PUTC}, /* ets_write_char */
+    {0x40001dcc,ROM_UART_PUTC1}, /* ets_uart_putc1 */
+    {0x400038a4,ROM_SPI_NOOP}, /* uart_buff_switch: ROM output stays on UART0 */
     {0x400024cc,ROM_PRINTF},{0x40002544,ROM_PRINTF},
     {0x4000242c,ROM_INSTALL_PUTC},{0x40002438,ROM_UART_PRINTF},
     {0x40004b1c,ROM_FLASH_READ},{0x40004a4c,ROM_FLASH_WRITE},
@@ -1594,6 +1596,10 @@ bool EspMachine::rom_service(u32 address,XtensaResult &result)
         ret=a;break;
     }
     case ROM_PUTC: uart_transmit(0,(u8)a);break;
+    case ROM_UART_PUTC1: /* cooked: '\r' dropped, '\n' sent as "\r\n" */
+        if((u8)a=='\n')uart_transmit(0,'\r');
+        if((u8)a!='\r')uart_transmit(0,(u8)a);
+        ret=(u8)a;break;
     case ROM_PRINTF:
         ok=rom_printf(text);
         if(ok) {

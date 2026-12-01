@@ -1365,6 +1365,13 @@ bool esp8266_rom_helpers()
      * while its Wi-Fi starts. */
     CHECK(call_esp8266_rom(m,0x400031b4,13,8) && m.cpu().reg(2)==16);
     CHECK(call_esp8266_rom(m,0x400031b4,16,8) && m.cpu().reg(2)==16);
+    /* uart_buff_switch, which Arduino's core calls as Serial starts, and
+     * ets_uart_putc1, which its crash report prints through: cooked, as
+     * the ROM prints, returning the character. */
+    CHECK(call_esp8266_rom(m,0x400038a4,0));
+    const char text[]="ab\r\nc";
+    for(unsigned i=0;text[i];++i)CHECK(call_esp8266_rom(m,0x40001dcc,(u8)text[i]) && m.cpu().reg(2)==(u8)text[i]);
+    CHECK(m.uart()=="ab\r\nc");
     return true;
 }
 
