@@ -291,6 +291,39 @@ static bool test_close_network_detaches_peer_callback()
     return true;
 }
 
+/* The BK7238's temperature sensor answers: a conversion on SARADC channel 7
+ * fills the FIFO and raises the SARADC interrupt by the next slow tick, as one
+ * on an external channel does, so the SDK's temperature read does not wait
+ * out its semaphore three times, 3 s, holding OpenBeken's timer task and with
+ * it the quick tick that reads its buttons. TSSI, channel 8, still stays
+ * silent. */
+static bool saradc_converts(int channel)
+{
+    BuildOptions opt;
+    opt.chip = "BK7238";
+    opt.only_uart = true;
+    BekenEmulator *e = new BekenEmulator(Bytes(0x1000, (char)0xFF), Bytes(), Bytes(), opt, pt_chip("BK7238"), 0);
+    e->net_sink = quiet_sink;
+    e->setup();
+    e->state.icu_int_enable |= 1u << 11;
+    wr(*e, 0x00802C08, (u32)channel);
+    wr(*e, 0x00802C0C, 0x14008);
+    const bool pending = e->state.saradc_pending > 0;
+    e->state.insn_count += SLOW_TICK_INSNS;
+    A::pacing(*e);
+    const bool raised = (e->state.pending_irqs & (1u << 11)) != 0;
+    delete e;
+    return pending && raised;
+}
+
+static bool test_the_bk7238_temperature_sensor_converts()
+{
+    PT_CHECK(saradc_converts(7), "the temperature channel converts");
+    PT_CHECK(saradc_converts(3), "an external channel converts as before");
+    PT_CHECK(!saradc_converts(8), "an unmodelled internal channel stays silent");
+    return true;
+}
+
 int gpio_emulator_tests()
 {
     pt_checks = 0;
@@ -298,6 +331,7 @@ int gpio_emulator_tests()
         const char *name;
         bool (*fn)();
     } tests[] = {
+        {"test_the_bk7238_temperature_sensor_converts", test_the_bk7238_temperature_sensor_converts},
         {"test_pin_routing_and_queued_drive", test_pin_routing_and_queued_drive},
         {"test_old_pwm_timer_status_uses_configured_channel", test_old_pwm_timer_status_uses_configured_channel},
         {"test_interrupt_register_hooks_and_icu_line", test_interrupt_register_hooks_and_icu_line},

@@ -221,6 +221,12 @@ public:
     std::string run_error;
     bool has_run_error;
 
+    /* The device units an executed instruction counts, in Thumb or ARM
+     * state, at the chip's CPU speed (Chip::cpu_speed); and so how many
+     * instructions a chunk of chunk_device_insns_ units runs. */
+    double insn_units(bool thumb) const;
+    u64 chunk_insns(bool thumb) const;
+
     /* diagnostics / GUI accessors */
     bool is_paused();
     void pause(bool p = true);
