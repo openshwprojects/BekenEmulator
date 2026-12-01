@@ -87,7 +87,7 @@ enum RomOp {
     ROM_EXTEND_SF_DF, ROM_TRUNC_DF_SF, ROM_ADD_DF, ROM_SUB_DF, ROM_MUL_DF, ROM_DIV_DF,
     ROM_MUL_DI, ROM_DIV_DI, ROM_UDIV_DI, ROM_UMOD_DI,
     ROM_SMOD, ROM_CLZSI2, ROM_ASHLDI3, ROM_ASHRDI3, ROM_LSHRDI3,
-    ROM_MD5_INIT, ROM_MD5_UPDATE, ROM_MD5_FINAL, ROM_8266_CRYPTO,
+    ROM_MD5_INIT, ROM_MD5_UPDATE, ROM_MD5_FINAL, ROM_8266_CRYPTO, ROM_8266_CIPHER, ROM_UART_PUTC1,
     ROM_SHA_ENABLE, ROM_SHA_DISABLE,
     ROM_CRC32_LE, ROM_CRC32_BE,
     ROM_LLDESC_BUILD_CHAIN, ROM_LLDESC_SET_OWNER, ROM_LLDESC_NUM2LINK,
@@ -127,6 +127,19 @@ const RomEntry esp8266_rom[] = {
     {0x4000ba28,ROM_8266_CRYPTO}, /* hmac_sha1 */
     {0x4000ba48,ROM_8266_CRYPTO}, /* sha1_prf */
     {0x4000b840,ROM_8266_CRYPTO}, /* pbkdf2_sha1 */
+    {0x400097ac,ROM_8266_CIPHER}, /* md5_vector */
+    {0x40009818,ROM_MD5_INIT},    /* MD5Init */
+    {0x40009834,ROM_MD5_UPDATE},  /* MD5Update */
+    {0x40009900,ROM_MD5_FINAL},   /* MD5Final */
+    {0x4000a160,ROM_8266_CIPHER}, /* hmac_md5_vector */
+    {0x4000a2cc,ROM_8266_CIPHER}, /* hmac_md5 */
+    {0x40009410,ROM_8266_CIPHER}, /* aes_unwrap */
+    {0x40009300,ROM_8266_CIPHER}, /* rijndaelKeySetupEnc */
+    {0x40008dd0,ROM_8266_CIPHER}, /* rijndaelKeySetupDec */
+    {0x40008ea4,ROM_8266_CIPHER}, /* aes_decrypt_init */
+    {0x400092d4,ROM_8266_CIPHER}, /* aes_decrypt */
+    {0x400092e4,ROM_8266_CIPHER}, /* aes_decrypt_deinit */
+    {0x4000dd68,ROM_8266_CIPHER}, /* rc4_skip */
     {0x40004cd0,ROM_GPIO}, /* gpio_output_set */
     {0x40004cf0,ROM_GPIO}, /* gpio_input_get */
     {0x40004d04,ROM_GPIO}, /* gpio_register_set */
@@ -144,6 +157,8 @@ const RomEntry esp8266_rom[] = {
     {0x40002a98,ROM_STRNCPY},{0x4000c0a0,ROM_STRNCPY},
     {0x40003b30,ROM_PUTC},{0x40002be8,ROM_PUTC},
     {0x40001da0,ROM_PUTC}, /* ets_write_char */
+    {0x40001dcc,ROM_UART_PUTC1}, /* ets_uart_putc1 */
+    {0x400038a4,ROM_SPI_NOOP}, /* uart_buff_switch: ROM output stays on UART0 */
     {0x400024cc,ROM_PRINTF},{0x40002544,ROM_PRINTF},
     {0x4000242c,ROM_INSTALL_PUTC},{0x40002438,ROM_UART_PRINTF},
     {0x40004b1c,ROM_FLASH_READ},{0x40004a4c,ROM_FLASH_WRITE},
@@ -200,6 +215,7 @@ const RomEntry esp8266_rom[] = {
     {0x40003170,ROM_SPI_NOOP}, /* ets_wdt_init */
     {0x40003158,ROM_SPI_NOOP}, /* ets_wdt_restore */
     {0x40002a40,ROM_SPI_NOOP}, /* ets_rtc_int_register */
+    {0x400031b4,ROM_ROUNDUP2}, /* roundup2 */
     {0x400025e0,ROM_RESET_REASON}, /* rtc_get_reset_reason */
     {0x40006b08,ROM_PHY_GET_ROMFUNCS}, /* phy_get_romfuncs */
     {0x40007268,ROM_8266_I2C_READ}, /* rom_i2c_readReg */
@@ -611,6 +627,15 @@ void EspMachine::initialize_memory()
             chip_==esp::CHIP_ESP32 && ranges[i].base==0x400c0000?1:3)); /* ESP32 RTC FAST: PRO only */
     if(chip_==esp::CHIP_ESP8266) {
         esp8266_rom_phy::initialize(regions_[0].bytes);
+        esp8266_rom_crypto::initialize(regions_[0].bytes);
+        /* The ROM fills two digit tables in its data RAM at reset, which
+         * NONOS libmain's vsnprintf formats every number from: left zero,
+         * each number printed as noughts. */
+        static const char lower[]="0123456789abcdef",upper[]="0123456789ABCDEF";
+        for(unsigned i=0;i<sizeof(lower);++i) {
+            regions_[0].bytes[0x3fffd848u-0x3ffe8000u+i]=lower[i];
+            regions_[0].bytes[0x3fffd85cu-0x3ffe8000u+i]=upper[i];
+        }
         Region bridge(esp8266_rom_phy::BRIDGE_BASE,0,false,true);
         bridge.bytes=esp8266_rom_phy::bridge_code();
         regions_.push_back(bridge);
@@ -1579,6 +1604,10 @@ bool EspMachine::rom_service(u32 address,XtensaResult &result)
         ret=a;break;
     }
     case ROM_PUTC: uart_transmit(0,(u8)a);break;
+    case ROM_UART_PUTC1: /* cooked: '\r' dropped, '\n' sent as "\r\n" */
+        if((u8)a=='\n')uart_transmit(0,'\r');
+        if((u8)a!='\r')uart_transmit(0,(u8)a);
+        ret=(u8)a;break;
     case ROM_PRINTF:
         ok=rom_printf(text);
         if(ok) {
@@ -2217,6 +2246,8 @@ bool EspMachine::rom_service(u32 address,XtensaResult &result)
         }
         ret = ~crc; break;
     }
+    /* Not accelerated under --rom-hle: a supplied ROM runs its own. */
+    case ROM_8266_CIPHER:
     case ROM_8266_CRYPTO: {
         u32 args[7]={a,b,c,active_cpu().rom_argument(3),active_cpu().rom_argument(4),
             active_cpu().rom_argument(5),0};

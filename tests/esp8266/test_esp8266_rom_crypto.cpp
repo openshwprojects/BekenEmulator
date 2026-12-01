@@ -121,6 +121,63 @@ int esp8266_rom_crypto_tests()
     u32 args[7]={KEY,3,LABEL,DATA,3,OUT,45},returned=0;
     CHECK(native_call(dispatched,0x4000ba48,args,returned));
     CHECK(get(dispatched,OUT,45)==(hmac_sha1("key",prefix+Bytes(1,0))+hmac_sha1("key",prefix+Bytes(1,1))+hmac_sha1("key",prefix+Bytes(1,2))).substr(0,45));
+    /* MD5, HMAC-MD5, AES key unwrap, AES-128 and RC4, by published
+     * vectors: RFC 1321, RFC 2202, RFC 3394, FIPS-197 and RFC 6229. */
+    m.put(DATA,"abc");m.put(PTR,p32le(DATA)+p32le(DATA+1));m.put(LEN,p32le(1)+p32le(2));
+    CHECK(invoke(m,0x400097ac,2,PTR,LEN,OUT) && m.get(OUT,16)==H("900150983cd24fb0d6963f7d28e17f72"));
+    m.put(KEY,Bytes(16,char(0x0b)));m.put(DATA,"Hi There");
+    CHECK(invoke(m,0x4000a2cc,KEY,16,DATA,8,OUT) && m.get(OUT,16)==H("9294727a3638bb1c13f48ef8158bfc9d"));
+    m.put(PTR,p32le(DATA)+p32le(DATA+3));m.put(LEN,p32le(3)+p32le(5));
+    CHECK(invoke(m,0x4000a160,KEY,16,2,PTR,LEN,OUT) && m.get(OUT,16)==H("9294727a3638bb1c13f48ef8158bfc9d"));
+    {u32 args[7]={KEY,16,6,PTR,LEN,OUT,0},result=0;
+     CHECK(esp8266_rom_crypto::call(m,0x4000a160,args,result) && result==~u32(0));}
+    m.put(KEY,H("000102030405060708090a0b0c0d0e0f"));
+    m.put(DATA,H("1fa68b0a8112b447aef34bd8fb5a7b829d3e862371d2cfe5"));
+    {u32 args[7]={KEY,2,DATA,OUT,0,0,0},result=1;
+     CHECK(esp8266_rom_crypto::call(m,0x40009410,args,result) && result==0);
+     CHECK(m.get(OUT,16)==H("00112233445566778899aabbccddeeff"));
+     m.put(DATA,H("00a68b0a8112b447aef34bd8fb5a7b829d3e862371d2cfe5"));
+     CHECK(esp8266_rom_crypto::call(m,0x40009410,args,result) && result==~u32(0));}
+    /* rijndaelKeySetupEnc: FIPS-197 A.1's w[0], w[4] and w[43], as words. */
+    m.put(KEY,H("2b7e151628aed2a6abf7158809cf4f3c"));
+    CHECK(invoke(m,0x40009300,CTX,KEY));
+    CHECK(g32le(m.get(CTX,176),0)==0x2b7e1516 && g32le(m.get(CTX,176),16)==0xa0fafe17 &&
+          g32le(m.get(CTX,176),172)==0xb6630ca6);
+    /* rijndaelKeySetupDec reverses the rounds; aes_decrypt takes FIPS-197
+     * B's and C.1's cipher text back, in place too, as aes_unwrap calls it. */
+    CHECK(invoke(m,0x40008dd0,CTX,KEY));
+    CHECK(g32le(m.get(CTX,176),0)==0xd014f9a8 && g32le(m.get(CTX,176),172)==0x09cf4f3c);
+    m.put(DATA,H("3925841d02dc09fbdc118597196a0b32"));
+    CHECK(invoke(m,0x400092d4,CTX,DATA,OUT) && m.get(OUT,16)==H("3243f6a8885a308d313198a2e0370734"));
+    m.put(KEY,H("000102030405060708090a0b0c0d0e0f"));m.put(DATA,H("69c4e0d86a7b0430d8cdb78070b4c55a"));
+    CHECK(invoke(m,0x40008dd0,CTX,KEY));
+    CHECK(invoke(m,0x400092d4,CTX,DATA,DATA) && m.get(DATA,16)==H("00112233445566778899aabbccddeeff"));
+    /* aes_decrypt_init keeps a 16-byte key's schedule in the ROM's buffer
+     * and refuses any other length; aes_decrypt_deinit clears it. */
+    {u32 args[7]={KEY,16,0,0,0,0,0},result=0;
+     CHECK(esp8266_rom_crypto::call(m,0x40008ea4,args,result) && result==esp8266_rom_crypto::AES_DECRYPT_BUFFER);
+     m.put(DATA,H("69c4e0d86a7b0430d8cdb78070b4c55a"));
+     CHECK(invoke(m,0x400092d4,result,DATA,OUT) && m.get(OUT,16)==H("00112233445566778899aabbccddeeff"));
+     CHECK(invoke(m,0x400092e4,result) && m.get(result,176)==Bytes(176,0));
+     args[1]=32;CHECK(esp8266_rom_crypto::call(m,0x40008ea4,args,result) && result==0);}
+    /* rc4_skip: RFC 6229's 40-bit key stream at offsets 0 and 256. */
+    m.put(KEY,H("0102030405"));m.put(DATA,Bytes(16,0));
+    CHECK(invoke(m,0x4000dd68,KEY,5,0,DATA,16) && m.get(DATA,16)==H("b2396305f03dc027ccc3524a0a1118a8"));
+    m.put(DATA,Bytes(16,0));
+    CHECK(invoke(m,0x4000dd68,KEY,5,256,DATA,16) && m.get(DATA,16)==H("1cfcf62b03eddb641d77dfcf7f8d8c93"));
+    /* MD5Init, Update and Final at the ESP8266's addresses, through the
+     * machine, and the AES tables the ROM fills at reset. */
+    {EspMachine md5m(esp::CHIP_ESP8266);CHECK(md5m.load(Bytes(0x100000,char(0xff)),image(),false));
+     CHECK(put(md5m,DATA,"abc"));
+     u32 init[7]={CTX,0,0,0,0,0,0},first[7]={CTX,DATA,1,0,0,0,0},rest[7]={CTX,DATA+1,2,0,0,0,0};
+     u32 fin[7]={OUT,CTX,0,0,0,0,0},returned=0;
+     CHECK(native_call(md5m,0x40009818,init,returned) && native_call(md5m,0x40009834,first,returned) &&
+           native_call(md5m,0x40009834,rest,returned) && native_call(md5m,0x40009900,fin,returned));
+     CHECK(get(md5m,OUT,16)==H("900150983cd24fb0d6963f7d28e17f72"));
+     CHECK(g32le(get(md5m,esp8266_rom_crypto::TE0,4),0)==0xc66363a5 &&
+           g32le(get(md5m,esp8266_rom_crypto::TE0+4*0xff,4),0)==0x2c16163a);
+     CHECK(g32le(get(md5m,esp8266_rom_crypto::TD0,4),0)==0x51f4a750);
+     CHECK(get(md5m,esp8266_rom_crypto::TD4S,1)==H("52") && get(md5m,esp8266_rom_crypto::RCONS+9,1)==H("36"));}
     /* Optional differential checks use a caller-supplied copyrighted ROM;
      * only defined context/output bytes and integer returns are compared. */
     const char *path=getenv("ESP8266_ROM");
