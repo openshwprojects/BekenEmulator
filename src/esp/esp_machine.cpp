@@ -628,6 +628,14 @@ void EspMachine::initialize_memory()
     if(chip_==esp::CHIP_ESP8266) {
         esp8266_rom_phy::initialize(regions_[0].bytes);
         esp8266_rom_crypto::initialize(regions_[0].bytes);
+        /* The ROM fills two digit tables in its data RAM at reset, which
+         * NONOS libmain's vsnprintf formats every number from: left zero,
+         * each number printed as noughts. */
+        static const char lower[]="0123456789abcdef",upper[]="0123456789ABCDEF";
+        for(unsigned i=0;i<sizeof(lower);++i) {
+            regions_[0].bytes[0x3fffd848u-0x3ffe8000u+i]=lower[i];
+            regions_[0].bytes[0x3fffd85cu-0x3ffe8000u+i]=upper[i];
+        }
         Region bridge(esp8266_rom_phy::BRIDGE_BASE,0,false,true);
         bridge.bytes=esp8266_rom_phy::bridge_code();
         regions_.push_back(bridge);

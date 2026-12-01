@@ -1372,6 +1372,11 @@ bool esp8266_rom_helpers()
     const char text[]="ab\r\nc";
     for(unsigned i=0;text[i];++i)CHECK(call_esp8266_rom(m,0x40001dcc,(u8)text[i]) && m.cpu().reg(2)==(u8)text[i]);
     CHECK(m.uart()=="ab\r\nc");
+    /* The digit tables the ROM fills at reset, which NONOS's vsnprintf reads. */
+    u32 digit;
+    CHECK(m.read(0x3fffd848+7,1,digit,false) && digit=='7');
+    CHECK(m.read(0x3fffd848+15,1,digit,false) && digit=='f');
+    CHECK(m.read(0x3fffd85c+10,1,digit,false) && digit=='A');
     return true;
 }
 
