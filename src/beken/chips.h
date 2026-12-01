@@ -39,8 +39,8 @@ struct Chip {
     bool bktimer_v2;            /* timer 3-5 interrupt status layout (timer v1) */
     bool rtthread_console;      /* hold console input until RT-Thread's msh /> */
     bool usb_plug_wake;         /* SCTRL_USB_PLUG_WAKEUP reports 5V present */
-    bool timer0_2_periods;      /* timer v1 whose 26 MHz group (Timers 0-2) counts to
-                                 * its programmed periods */
+    bool timer0_2_periods;      /* timer v1 whose 26 MHz group (Timers 0-2) and
+                                 * Timer 5 count to their programmed periods */
     int cpu_speed;              /* how many times the model's clock the CPU runs:
                                  * an executed instruction counts 1/cpu_speed of
                                  * its device units (BekenEmulator::insn_units) */
@@ -63,14 +63,10 @@ struct Chip {
     bool is_timer_v1() const { return !is_timer_v2(); }
     bool is_timer_v2() const { return timer && timer[0] == 'v' && timer[1] == '2'; }
     /* Whether timer `idx` (0-5) fires at its programmed period. On the
-     * BK7238 that is the 26 MHz group and Timer 5, counted in slow ticks
-     * (BekenEmulator::timer_period); Timer 3 keeps the fixed tick, and
-     * Timer 4 is as it was: given its period, the Onforu floodlight case's
-     * PWM readings moved. */
+     * BK7238 that is the 26 MHz group and Timer 5; Timer 3 keeps the fixed
+     * tick, and Timer 4 is as it was: given its period, the Onforu
+     * floodlight case's PWM readings moved. */
     bool timer_counts(int idx) const { return is_timer_v2() || (timer0_2_periods && (idx < 3 || idx == 5)); }
-    /* Whether timer `idx` counts in slow ticks, where Timer 3's fixed
-     * tick is raised: the 32 kHz group of a timer v1 chip. */
-    bool timer_on_slow_tick(int idx) const { return !is_timer_v2() && idx >= 3; }
 };
 
 const Chip &default_chip();
