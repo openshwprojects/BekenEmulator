@@ -213,6 +213,7 @@ const RomEntry esp8266_rom[] = {
     {0x40003170,ROM_SPI_NOOP}, /* ets_wdt_init */
     {0x40003158,ROM_SPI_NOOP}, /* ets_wdt_restore */
     {0x40002a40,ROM_SPI_NOOP}, /* ets_rtc_int_register */
+    {0x400031b4,ROM_ROUNDUP2}, /* roundup2 */
     {0x400025e0,ROM_RESET_REASON}, /* rtc_get_reset_reason */
     {0x40006b08,ROM_PHY_GET_ROMFUNCS}, /* phy_get_romfuncs */
     {0x40007268,ROM_8266_I2C_READ}, /* rom_i2c_readReg */

@@ -1350,6 +1350,24 @@ bool rom_memory_and_printf()
     return true;
 }
 
+bool call_esp8266_rom(EspMachine &m,u32 entry,u32 a=0,u32 b=0,u32 c=0)
+{
+    m.cpu().set_reg(0,0x40100000);m.cpu().set_reg(2,a);m.cpu().set_reg(3,b);m.cpu().set_reg(4,c);
+    m.cpu().set_pc(entry);
+    return m.step()==XTENSA_OK && m.cpu().pc()==0x40100000;
+}
+
+/* Small ROM services NONOS firmware calls as it starts. */
+bool esp8266_rom_helpers()
+{
+    EspMachine m(esp::CHIP_ESP8266);CHECK(m.load(Bytes(0x100000,'\xff'),image_for(esp::CHIP_ESP8266),false));
+    /* roundup2(x, power of two), as Sonoff's NONOS 2.2 firmware calls it
+     * while its Wi-Fi starts. */
+    CHECK(call_esp8266_rom(m,0x400031b4,13,8) && m.cpu().reg(2)==16);
+    CHECK(call_esp8266_rom(m,0x400031b4,16,8) && m.cpu().reg(2)==16);
+    return true;
+}
+
 bool flash_and_unknown_service()
 {
     Bytes flash(0x100000,'\xff');flash.replace(0x1234,4,"test");
@@ -2334,7 +2352,7 @@ bool radio_snapshot()
 int run_esp_machine_tests()
 {
     checks=0;
-    if(!memory_maps() || !uart_mmio() || !flash_load_is_byte_exact() || !instruction_fetch_boundaries() || !unsigned_64_bit_rom_conversion() || !rom_arithmetic_boundaries() || !esp8266_phy_rom_table() || !esp8266_rom_analog_i2c() || !esp8266_rom_masked_i2c() || !esp8266_rom_pbus() || !esp8266_rom_pbus_read() || !esp8266_rom_pbus_power() || !esp8266_rom_pbus_modes() || !esp8266_rom_pbus_tx_off() || !esp8266_rom_pbus_workmode() || !esp8266_rom_analog_sequences() || !esp8266_rom_phy_registers() || !esp8266_rom_sar_init() || !esp8266_rom_power_detector() || !esp8266_rom_exception_handlers() || !esp8266_rom_tones() || !esp8266_rom_power_db() || !esp8266_rom_linear_power() || !esp8266_rom_iq_trim() || !esp8266_rom_dc_calibration() || !esp8266_rom_iq_measurement() || !esp8266_rom_loopback_gain() || !esp8266_rom_analog_tx_scale() || !esp8266_rom_rx_iq_trim() || !esp8266_rom_mhz2ieee() || !rom_memory_and_printf() ||
+    if(!memory_maps() || !uart_mmio() || !flash_load_is_byte_exact() || !instruction_fetch_boundaries() || !unsigned_64_bit_rom_conversion() || !rom_arithmetic_boundaries() || !esp8266_phy_rom_table() || !esp8266_rom_analog_i2c() || !esp8266_rom_masked_i2c() || !esp8266_rom_pbus() || !esp8266_rom_pbus_read() || !esp8266_rom_pbus_power() || !esp8266_rom_pbus_modes() || !esp8266_rom_pbus_tx_off() || !esp8266_rom_pbus_workmode() || !esp8266_rom_analog_sequences() || !esp8266_rom_phy_registers() || !esp8266_rom_sar_init() || !esp8266_rom_power_detector() || !esp8266_rom_exception_handlers() || !esp8266_rom_tones() || !esp8266_rom_power_db() || !esp8266_rom_linear_power() || !esp8266_rom_iq_trim() || !esp8266_rom_dc_calibration() || !esp8266_rom_iq_measurement() || !esp8266_rom_loopback_gain() || !esp8266_rom_analog_tx_scale() || !esp8266_rom_rx_iq_trim() || !esp8266_rom_mhz2ieee() || !rom_memory_and_printf() || !esp8266_rom_helpers() ||
        !flash_and_unknown_service() || !mapped_image_and_rejection() || !gpio_registers() ||
        !printf_callback_and_stack_arguments() || !banked_flash_and_frequency() || !rtc_alarm_sequence() ||
        !rom_uart_handoff() || !rfpll_calibration() || !rf_channel_and_noise() || !rfpll_tuning() ||
