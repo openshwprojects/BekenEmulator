@@ -52,8 +52,11 @@ static u32 audio_rate(const AudioState &a, bool adc)
     if (manual) {
         u32 frac = a.regs[adc ? 0x1A : 0x19];
         if (frac) {
-            /* 12000 * CONST_DIV_48K / fracmod; 0x043B5554 selects 12 kHz */
-            u64 r = (12000ULL * 0x043B5554ULL) / frac;
+            /* ADC uses 12000 * CONST_DIV_48K / fracmod (CONST selects
+             * 12 kHz); the DAC divider has a 4x base: 48000 * CONST / frac
+             * (CONST<<1 = 24 kHz, CONST<<2 = 12 kHz). */
+            u64 base = adc ? 12000ULL : 48000ULL;
+            u64 r = (base * 0x043B5554ULL) / frac;
             if (r < 1000) r = 1000;
             if (r > 96000) r = 96000;
             rate = (u32)r;

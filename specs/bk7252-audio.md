@@ -39,12 +39,15 @@ at `0x00802B00/0x00802B28/0x00802B38`.
 
 When the manual fractional-mode bit is clear for a side, the rate is the
 `AUDIO_CONFIG` selection (`8000/16000/44100/48000`). When set, the divider word
-`fracmod` yields `rate = 12000 * 0x043B5554 / fracmod`, clamped to
-1000..96000 Hz. Observed firmware programming: ADC 24 kSa/s (capture),
-DAC 6–8 kSa/s (playback). `0x043B5554` is the SDK's `CONST_DIV_48K`
-(selects 12 kHz); `0x021DAAAA` (half) gives 24 kHz, `0x06590000` gives 8 kHz,
-`0x01964000` gives 32 kHz and `0x0876AAAA` gives 6 kHz. Field selections
-`0..3` map to 8/16/44.1/48 kHz when manual fractional mode is off.
+`fracmod` yields `rate = 12000 * 0x043B5554 / fracmod` for the ADC and
+`rate = 48000 * 0x043B5554 / fracmod` for the DAC, clamped to 1000..96000 Hz.
+The DAC divider has a 4x base. Observed firmware programming: ADC 24 kSa/s
+(capture, `ADC_FRACMOD=0x021DAAAA` = CONST_DIV_48K>>1); DAC 8 kSa/s by field
+selection in RX and 24 kSa/s in digital calibration TX
+(`DAC_FRACMOD=0x0876AAA8` = CONST_DIV_48K<<1). `0x043B5554` is the SDK's
+`CONST_DIV_48K`; for the ADC `0x021DAAAA` gives 24 kHz, `0x06590000` gives
+8 kHz and `0x01964000` gives 32 kHz. Field selections `0..3` map to
+8/16/44.1/48 kHz when manual fractional mode is off.
 
 ## FIFOs, thresholds and interrupts
 

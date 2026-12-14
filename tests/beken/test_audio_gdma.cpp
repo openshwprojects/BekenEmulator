@@ -282,6 +282,25 @@ static bool test_manual_fractional_rates()
     PT_CHECK(e8->state.audio.adc_total == 1, "8 kHz manual rate produces one sample per 1000 insns");
     PT_CHECK(rd(*e8, AUDIO_ADC_PORT) == sample_word(one[0]), "8k sample matches");
     delete e8;
+
+    /* DAC manual fractional divider has a 4x base: 0x0876AAA8
+     * (CONST_DIV_48K << 1) is 24 kSa/s (seen in digital calibration TX). */
+    BekenEmulator *d = make_emu();
+    wr(*d, AUDIO_BASE + 0x60, 1); /* DAC_FRACMOD_MANUAL */
+    wr(*d, AUDIO_BASE + 0x64, 0x0876AAA8u);
+    const u32 words[4] = {0x01002000u, 0x02003000u, 0x03004000u, 0x04005000u};
+    for (int i = 0; i < 4; i++)
+        wr(*d, AUDIO_DAC_PORT, words[i]);
+    wr(*d, AUDIO_CONFIG, 0xCF); /* ADC+DAC enable, 48k field, DAC manual 24k */
+    step(*d, 1000); /* 1000 * 24000 / 5M = 4.8 -> 4 samples */
+    Bytes cap = d->audio_capture();
+    PT_CHECK(cap.size() == 16, "DAC manual 24k drains four samples");
+    for (int i = 0; i < 4; i++) {
+        u32 got = (u8)cap[i * 4] | ((u32)(u8)cap[i * 4 + 1] << 8)
+                  | ((u32)(u8)cap[i * 4 + 2] << 16) | ((u32)(u8)cap[i * 4 + 3] << 24);
+        PT_CHECK(got == words[i], "DAC 24k sample matches");
+    }
+    delete d;
     return true;
 }
 
