@@ -50,6 +50,7 @@ backend tests remain in `tests/`. Module paths below omit `.cpp` / `.h` suffixes
 | ARM CPU Core | `src/arch/arm/arm_cpu`, `src/arch/arm/arm_exec`, `src/arch/arm/arm_thumb`, `src/arch/arm/arm_thumb2` | Full ARM (A32) + Thumb/Thumb-2 interpreter, banked registers, exceptions |
 | Peripherals | `src/beken/gpio`, `src/beken/periph`, `src/tuyamcu`, `src/beken/blecore`, `src/wpa2` | GPIO/PWM/SARADC decode, TuyaMCU UART1 codec+MCU, RivieraWaves BLE 5.x core, WPA2 |
 | SoC & MMIO | `src/beken/emulator*` | ICU/timers (BK7231 & BK7252), UART1/UART2, flash & SPI controllers, SARADC, PWM, WDT, deep sleep, camera/EJPEG, GDMA |
+| BK7252 audio & GDMA | `src/beken/audio` | Audio FIFO/threshold/IRQ block (`0x00802B00`) and GDMA v1 repeat/loop/telemetry engine (`0x00809000`) with PCM injection/capture |
 | Wi-Fi & Network | `src/beken/wifimac`, `src/wifipeer`, `src/netstack`, `src/beken/tuya_config` | RivieraWaves nxmac MAC, virtual 802.11 AP/STA (open + WPA2-PSK), user-mode IP stack (ARP, DHCP, DNS, NTP, ICMP, TCP, HTTP, MQTT, TLS-PSK-GCM, `--net-forward`, PCAP capture), Tuya flash config decoder |
 | Front Ends | `src/cli` (`bekensim`), `tools/sim_ui` (Win32 GUI), `tools/make_obk_config` | CLI runner, interactive Win32 GUI, OpenBeken config image tool |
 | Test Suite | `tests/unittests`, `tests/self_test`, `tests/testcase_data` | Module unit tests and full firmware regression suite |
