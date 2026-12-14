@@ -179,6 +179,7 @@ UNIT_SRC := \
     tests/unittests.cpp \
     tests/beken/test_chips.cpp \
     tests/beken/test_timers.cpp \
+    tests/beken/test_audio_gdma.cpp \
     tests/beken/test_gpio_button.cpp \
     tests/beken/test_gpio_emulator.cpp \
     tests/beken/test_image_loader.cpp \
