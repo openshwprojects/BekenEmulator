@@ -1,3 +1,5 @@
+<!-- SPDX-License-Identifier: GPL-3.0-only -->
+
 # BK7252 GDMA v1 — behavioural specification
 
 Clean-room specification for the emulator model in `src/beken/audio.cpp`.

@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: GPL-3.0-only */
 /* BK7252 audio block (0x00802B00) and GDMA v1 (0x00809000) model tests. */
 #include "beken/pytests.h"
 #include "beken/chips.h"

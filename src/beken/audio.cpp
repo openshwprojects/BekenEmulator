@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: GPL-3.0-only */
 /* BK7252 audio codec block and GDMA v1 engine. See audio.h and
  * specs/bk7252-audio.md / specs/bk7252-gdma.md for the hardware facts
  * this model follows. */

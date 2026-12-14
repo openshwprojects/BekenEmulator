@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-only
 """Generate a synthetic 4FSK discriminator-audio stream (raw s16le mono).
 
 Used to feed the BK7252 audio ADC in the emulator (BK_AUDIO_IN). Symbol levels

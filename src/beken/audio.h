@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: GPL-3.0-only */
 /* BK7252 audio codec block (AUDIO_BASE 0x00802B00) and its GDMA v1 engine.
  *
  * Register and behaviour notes are derived from the public hardware facts in
