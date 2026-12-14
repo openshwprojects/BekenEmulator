@@ -10,6 +10,7 @@
 #include "platform.h"
 #include "arch/arm/arm_cpu.h"
 #include "beken/chips.h"
+#include "beken/audio.h"
 #include "beken/gpio.h"
 #include "tuyamcu.h"
 #include "beken/beken_crypto.h"
@@ -166,6 +167,8 @@ struct SimState {
     u64 rx_next_line_insn;
     u32 audio_fifo_conf;
     int audio_dac_writes;
+    AudioState audio;
+    GdmaState gdma;
     std::map<int, u32> gdma_remain;
     std::map<int, HwI2cBus> hw_i2c;
     /* camera / ejpeg */
@@ -232,6 +235,11 @@ public:
     bool set_adc_input(const std::string &target, int value, std::string *err = 0);
     int get_adc_input(int channel) const;
     void set_energy_meter(double v, double a, double w, int cf_pin, int cf1_pin, int sel_pin, int sel_lv);
+    /* audio sample injection/capture (BK7252 audio block; raw s16le mono
+     * samples for input, interleaved L/R s16le words for capture output) */
+    void set_audio_input(const Bytes &pcm, bool loop = false);
+    Bytes audio_capture() const { return audio_capture_; }
+    void clear_audio_capture() { audio_capture_.clear(); }
 
     /* --- GUI front-end hooks (tools/sim_ui) --- */
     /* Every frame the IP bridge carried: ("from device"/"to device", bytes, us). */
@@ -366,6 +374,10 @@ private:
     int meter_cf_ticks_, meter_cf1_ticks_, meter_cf_lv_, meter_cf1_lv_;
 
     FlashState flash_state_;
+    Bytes audio_in_;
+    size_t audio_in_pos_;
+    bool audio_in_loop_;
+    Bytes audio_capture_;
     const char *uart_src_;
 
     bool have_resume_at_;
@@ -479,6 +491,17 @@ private:
     void timer_enable_changed(SimState &s, int bank, u32 old_ctl, u32 new_ctl);
     void tick_hw_timers(SimState &s);
     u64 next_timer_due(const SimState &s) const; /* 0 = None */
+    /* BK7252 audio block + GDMA v1 (audio.cpp) */
+    bool bk_audio_read(u32 address, u32 *out);
+    bool bk_audio_write(u32 address, u32 value);
+    void bk_audio_tick();
+    u32 bk_audio_input_word();
+    void bk_audio_output_word(u32 word);
+    bool bk_gdma_v1_read(u32 address, u32 *out);
+    bool bk_gdma_v1_write(u32 address, u32 value);
+    bool bk_gdma_v1_step(int ch, int &budget, bool audio_only);
+    void bk_gdma_v1_run(int budget, bool audio_only);
+    void bk_gdma_v1_sync_irq();
 
     /* Wi-Fi peer <-> MAC <-> IP-stack callback trampolines (ctx = this). */
     static const u64 NET_LATENCY_US = 3000;

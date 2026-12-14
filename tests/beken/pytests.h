@@ -23,6 +23,7 @@ int image_loader_tests();
 int watchdog_tests();
 int chips_tests();
 int timers_tests();
+int audio_gdma_tests();
 
 struct PyTestAccess {
     typedef BekenEmulator E;

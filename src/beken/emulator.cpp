@@ -131,7 +131,7 @@ BekenEmulator::BekenEmulator(const Bytes &raw_flash, const Bytes &bootloader, co
     : uart_sink(0), uart_sink_ctx(0), net_sink(0), net_sink_ctx(0), reset_count(0), has_run_error(false),
       chip(0), cpu_(mem_), raw_flash_(raw_flash), bootloader_(bootloader), app_(app),
       flash_page0_word0_(0), opt_(opt),
-      exception_vector_base_(0), tuyamcu_(0), blecore_(0), wifimac_(0), wifi_peer_(0), trng_state_(0),
+      exception_vector_base_(0), audio_in_pos_(0), audio_in_loop_(false), tuyamcu_(0), blecore_(0), wifimac_(0), wifi_peer_(0), trng_state_(0),
       have_trng_(false), network_insn_offset_(0), stopping_(0), watchdog_reset_pending_(false),
       paused_(false), resume_(true), uart_src_(0), have_resume_at_(false), resume_at_(0),
       have_power_on_ctx_(false), deep_sleep_wake_pending_valid_(false), deep_sleep_wake_pending_pin_(-1),
@@ -539,6 +539,13 @@ void BekenEmulator::pause(bool p)
         paused_ = false;
         resume_.set();
     }
+}
+
+void BekenEmulator::set_audio_input(const Bytes &pcm, bool loop)
+{
+    audio_in_ = pcm;
+    audio_in_pos_ = 0;
+    audio_in_loop_ = loop;
 }
 
 void BekenEmulator::feed_uart1(const Bytes &data)

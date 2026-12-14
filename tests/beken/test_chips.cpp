@@ -293,9 +293,9 @@ static bool test_audio_block()
         const char *name = OLD_IDS[i].name;
         BekenEmulator *emu = make_emu(name);
         emu->setup();
-        emu->mmio_write(0x00802B08u, 4, 0x3Cu);
+        emu->mmio_write(0x00802B28u, 4, 0x210u); /* AUD_FIFO_CONFIG */
         bool has_audio = (std::string(name) == "BK7252" || std::string(name) == "BK7252N");
-        PT_CHECK(emu->state.audio_fifo_conf == (has_audio ? 0x3Cu : 0u), name);
+        PT_CHECK(emu->state.audio.regs[0x0A] == (has_audio ? 0x210u : 0u), name);
         delete emu;
     }
     return true;

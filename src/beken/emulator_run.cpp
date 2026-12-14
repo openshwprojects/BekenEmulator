@@ -340,10 +340,6 @@ void BekenEmulator::pacing_inner()
             else
                 state.timer3_5_ctl |= (1u << 7);
         }
-        if (chip->has_audio() && (state.icu_int_enable & (1u << 10)) && (state.audio_fifo_conf & 0x3C)) {
-            state.audio_dac_writes = 0;
-            state.pending_irqs |= (1u << 10);
-        }
         tick_camera_ejpeg();
         if (state.saradc_pending && (state.icu_int_enable & (1u << 11)))
             state.pending_irqs |= (1u << 11);
@@ -369,6 +365,8 @@ void BekenEmulator::pacing_inner()
 
     if (chip->is_timer_v2())
         tick_hw_timers(state);
+    if (chip->has_audio())
+        bk_audio_tick();
     if ((state.timer0_2_ctl & (0x7u << 7)) || (state.timer3_5_ctl & (0x7u << 7)))
         state.pending_irqs |= (1u << 8);
     else
@@ -809,6 +807,16 @@ void BekenEmulator::setup()
                 mem_.write_bytes((u32)(0x10000 + idx), uart1_pat);
                 idx = app_mem.find(nouart_pat, idx + 1);
             }
+        }
+    }
+    {
+        std::string ain = env_get("BK_AUDIO_IN");
+        if (!ain.empty()) {
+            Bytes pcm;
+            if (read_file(ain, pcm))
+                set_audio_input(pcm, env_has("BK_AUDIO_IN_LOOP"));
+            else
+                fprintf(stderr, "[AUDIO] cannot read BK_AUDIO_IN=%s\n", ain.c_str());
         }
     }
     flash_page0_ = mem_.read_bytes(0, 0x800);

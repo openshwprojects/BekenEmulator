@@ -157,6 +157,7 @@ int main(int argc, char **argv)
         /* unit tests in tests/ */
         {"chips", chips_tests},
         {"timers", timers_tests},
+        {"audio_gdma", audio_gdma_tests},
         {"gpio_emulator", gpio_emulator_tests},
         {"image_loader", image_loader_tests},
         {"watchdog", watchdog_tests},

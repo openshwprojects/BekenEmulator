@@ -433,6 +433,13 @@ void BekenEmulator::mmio_write_regs(u32 address, int size, u32 value)
 {
     value &= 0xFFFFFFFF;
 
+    if (chip->has_audio()) {
+        if (bk_gdma_v1_write(address, value))
+            return;
+        if (bk_audio_write(address, value))
+            return;
+    }
+
     if (address == UART1_FIFO_PORT) {
         u8 b_val = value & 0xFF;
         note_uart_tx(1, b_val);
@@ -717,14 +724,6 @@ void BekenEmulator::mmio_write_regs(u32 address, int size, u32 value)
         state.pwm_regs[off] = value;
         if (emit_insns_)
             state.pwm_dirty.insert(off);
-    }
-    if (chip->has_audio()) {
-        if (address == 0x00802B08) {
-            state.audio_fifo_conf = value;
-            if (!(value & 0x3C))
-                state.pending_irqs &= ~(1u << 10);
-        } else if (address == 0x00802B1C)
-            state.audio_dac_writes++;
     }
     if (address == 0x00802A04) {
         u32 w1c = value & 0x3F;
