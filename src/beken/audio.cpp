@@ -277,6 +277,9 @@ bool BekenEmulator::bk_gdma_v1_read(u32 address, u32 *out)
         int ch = gdma_addr_channel(address);
         if (ch < 0)
             return false;
+        /* Camera/EJPEG transfers are paced by the EJPEG model, not this engine. */
+        if (state.ejpeg_dma_ch == ch)
+            return false;
         u32 reg = (off - (u32)ch * 0x20) / 4;
         GdmaChanState &c = g.ch[ch];
         switch (reg) {
@@ -294,6 +297,8 @@ bool BekenEmulator::bk_gdma_v1_read(u32 address, u32 *out)
     }
     if (off >= 0xC0 && off < 0xC0 + 6 * 4) {
         int ch = (int)((off - 0xC0) / 4);
+        if (state.ejpeg_dma_ch == ch)
+            return false;
         GdmaChanState &c = g.ch[ch];
         *out = (c.active ? (c.remaining & 0x1FFFF) : (c.remaining & 0x1FFFF))
                | ((c.fin_cnt & 0xF) << 24) | ((c.hfin_cnt & 0xF) << 28);
@@ -326,6 +331,18 @@ bool BekenEmulator::bk_gdma_v1_write(u32 address, u32 value)
             bool was = c.active != 0;
             c.conf = value;
             if ((value & 1u) && !was) {
+                bool ejpeg_xfer = !(value & (1u << 8)) && (value & (1u << 9))
+                    && ((chip->is_ejpeg_v1() && c.src_start == 0x0080A014u)
+                        || (chip->is_ejpeg_v2() && c.src_start == 0x00A03014u));
+                if (ejpeg_xfer) {
+                    gdma_start(ch, value);
+                    state.gdma_conf[ch] = value & ~1u;
+                    c.conf = value & ~1u;
+                    c.active = 0;
+                    return true;
+                }
+                if (state.ejpeg_dma_ch == ch)
+                    state.ejpeg_dma_ch = -1;
                 c.cur_src = c.src_start;
                 c.cur_dst = c.dst_start;
                 c.cycle_len = ((value >> 16) & 0xFFFF) + 1;
@@ -337,6 +354,9 @@ bool BekenEmulator::bk_gdma_v1_write(u32 address, u32 value)
                 bk_gdma_v1_run(1 << 20, false);
             } else if (!(value & 1u) && was) {
                 c.active = 0;
+            } else if (state.ejpeg_dma_ch == ch) {
+                state.gdma_conf[ch] = value & ~1u;
+                c.conf = value & ~1u;
             }
             break;
         }
