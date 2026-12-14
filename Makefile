@@ -72,6 +72,7 @@ BEKEN_SRC := \
     src/beken/tuya_config.cpp \
     src/beken/blecore.cpp \
     src/beken/wifimac.cpp \
+    src/beken/audio.cpp \
     src/beken/emulator.cpp \
     src/beken/emulator_run.cpp \
     src/beken/emulator_mmio.cpp \

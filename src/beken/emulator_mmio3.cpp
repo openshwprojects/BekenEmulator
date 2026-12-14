@@ -35,6 +35,13 @@ static const u32 GPIO_INTSTA2 = GPIO_BASE + 58 * 4;
 
 void BekenEmulator::mmio_read(u32 address, int size)
 {
+    if (chip->has_audio()) {
+        u32 av = 0;
+        if (bk_gdma_v1_read(address, &av) || bk_audio_read(address, &av)) {
+            W(address, av);
+            return;
+        }
+    }
     if (address == UART1_FIFO_STATUS || address == UART2_FIFO_STATUS) {
         u32 status = (1u << 17) | (1u << 20);
         bool rxp = (address == UART1_FIFO_STATUS && rx_active())
@@ -384,13 +391,6 @@ void BekenEmulator::mmio_read(u32 address, int size)
         W(address, status);
         return;
     }
-    if (chip->has_audio() && address == 0x00802B38) {
-        u32 sta = (state.audio_fifo_conf & 0x3C) ? ((1u << 18) | (1u << 19)) : 0;
-        if (state.audio_dac_writes >= 256)
-            sta |= 0x4000 | 0x8000;
-        W(address, sta);
-        return;
-    }
     if (address == 0x00803008) {
         u32 word_addr = flash_state_.addr + (u32)flash_state_.read_idx * 4;
         flash_state_.read_idx++;
@@ -631,6 +631,56 @@ static void deserialize_state_ext(SimState &s, const Bytes &b, size_t &p) {
     s.spi_tx = sg_bytes(b, p); s.spi_rx = sg_bytes(b, p);
 }
 
+/* Appended optional block ("BKAU") for the BK7252 audio FIFOs and GDMA v1
+ * engine; snapshots written before it simply lack the block. */
+static const u32 SNAP_BKAU_TAG = 0x55414B42u;
+static void serialize_bkau(const SimState &s, Bytes &b) {
+    const AudioState &a = s.audio;
+    for (int i = 0; i < 0x30; i++) sp_u32(b, a.regs[i]);
+    sp_i(b, a.adc_head); sp_i(b, a.adc_tail); sp_i(b, a.adc_count);
+    sp_i(b, a.dac_head); sp_i(b, a.dac_tail); sp_i(b, a.dac_count);
+    for (int i = 0; i < BK_AUDIO_FIFO_DEPTH; i++) sp_u32(b, a.adc_fifo[i]);
+    for (int i = 0; i < BK_AUDIO_FIFO_DEPTH; i++) sp_u32(b, a.dac_fifo[i]);
+    sp_u64(b, a.adc_acc); sp_u64(b, a.dac_acc); sp_u64(b, a.last_tick_insn);
+    sp_u64(b, a.adc_total); sp_u64(b, a.dac_total);
+    const GdmaState &g = s.gdma;
+    sp_u32(b, g.prio_mode); sp_u32(b, g.int_status);
+    for (int i = 0; i < BK_GDMA_CHANNELS; i++) {
+        sp_u32(b, g.src_pause[i]); sp_u32(b, g.dst_pause[i]);
+        const GdmaChanState &c = g.ch[i];
+        sp_u32(b, c.conf); sp_u32(b, c.dst_start); sp_u32(b, c.src_start);
+        sp_u32(b, c.dst_loop_end); sp_u32(b, c.dst_loop_start);
+        sp_u32(b, c.src_loop_end); sp_u32(b, c.src_loop_start);
+        sp_u32(b, c.mux); sp_u32(b, c.cur_src); sp_u32(b, c.cur_dst);
+        sp_u32(b, c.remaining); sp_u32(b, c.cycle_len); sp_u32(b, c.acc);
+        sp_u32(b, (u32)c.acc_bytes); sp_u32(b, (u32)c.active); sp_u32(b, (u32)c.hfin_done);
+        sp_u32(b, c.fin_cnt); sp_u32(b, c.hfin_cnt);
+    }
+}
+static void deserialize_bkau(const Bytes &b, size_t &p, SimState &s) {
+    AudioState &a = s.audio;
+    for (int i = 0; i < 0x30; i++) a.regs[i] = sg_u32(b, p);
+    a.adc_head = sg_i(b, p); a.adc_tail = sg_i(b, p); a.adc_count = sg_i(b, p);
+    a.dac_head = sg_i(b, p); a.dac_tail = sg_i(b, p); a.dac_count = sg_i(b, p);
+    for (int i = 0; i < BK_AUDIO_FIFO_DEPTH; i++) a.adc_fifo[i] = sg_u32(b, p);
+    for (int i = 0; i < BK_AUDIO_FIFO_DEPTH; i++) a.dac_fifo[i] = sg_u32(b, p);
+    a.adc_acc = sg_u64(b, p); a.dac_acc = sg_u64(b, p); a.last_tick_insn = sg_u64(b, p);
+    a.adc_total = sg_u64(b, p); a.dac_total = sg_u64(b, p);
+    GdmaState &g = s.gdma;
+    g.prio_mode = sg_u32(b, p); g.int_status = sg_u32(b, p);
+    for (int i = 0; i < BK_GDMA_CHANNELS; i++) {
+        g.src_pause[i] = sg_u32(b, p); g.dst_pause[i] = sg_u32(b, p);
+        GdmaChanState &c = g.ch[i];
+        c.conf = sg_u32(b, p); c.dst_start = sg_u32(b, p); c.src_start = sg_u32(b, p);
+        c.dst_loop_end = sg_u32(b, p); c.dst_loop_start = sg_u32(b, p);
+        c.src_loop_end = sg_u32(b, p); c.src_loop_start = sg_u32(b, p);
+        c.mux = sg_u32(b, p); c.cur_src = sg_u32(b, p); c.cur_dst = sg_u32(b, p);
+        c.remaining = sg_u32(b, p); c.cycle_len = sg_u32(b, p); c.acc = sg_u32(b, p);
+        c.acc_bytes = (u8)sg_u32(b, p); c.active = (u8)sg_u32(b, p); c.hfin_done = (u8)sg_u32(b, p);
+        c.fin_cnt = sg_u32(b, p); c.hfin_cnt = sg_u32(b, p);
+    }
+}
+
 void BekenEmulator::save_snapshot(const std::string &path)
 {
     /* Layout: magic, CPU context, insn_count, mapped regions, SimState, the
@@ -689,6 +739,8 @@ void BekenEmulator::save_snapshot(const std::string &path)
     sp_b(blob, have_trng_);
     sp_u32(blob, trng_state_);
     sp_u64(blob, network_insn_offset_);
+    sp_u32(blob, SNAP_BKAU_TAG);
+    serialize_bkau(state, blob);
     write_file(path, blob);
     net_log(strf("[SNAPSHOT] saved %s at %llu instructions (%llu bytes)", path.c_str(),
                  (unsigned long long)state.insn_count, (unsigned long long)blob.size()));
@@ -864,6 +916,10 @@ bool BekenEmulator::load_snapshot(const std::string &path, std::string *err)
             have_trng_ = true;
         }
         network_insn_offset_ = sg_u64(blob, p);
+        if (p + 4 <= blob.size() && g32le(blob, p) == SNAP_BKAU_TAG) {
+            p += 4;
+            deserialize_bkau(blob, p, state);
+        }
     }
     cpu_.context_restore(ctx);
     u32 pc = cpu_.reg_read(REG_PC);
