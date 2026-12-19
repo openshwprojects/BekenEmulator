@@ -633,10 +633,69 @@ bool recursive_window_spills() {
     }
     return true;
 }
+
+/* The frame-by-frame window overflow check the CPU used before the one-mask test: the reference
+ * xtensa_window_overflow_frame() is held to. */
+unsigned window_overflow_frame_by_loop(u32 windowstart, unsigned wb, unsigned highest) {
+    for (unsigned n = 1; n <= highest / 4; ++n)
+        if (windowstart & (1u << ((wb + n) & 15))) return n;
+    return 0;
+}
+
+bool window_check_pair() {
+    /* A/B pair, exhaustive: every WINDOWSTART (16 bits, plus junk above them), every WINDOWBASE
+     * 0-15 (and some past 15), every register a0-a15 an instruction can name. */
+    unsigned differ = 0, overflows = 0;
+    for (u32 ws = 0; ws < 0x10000u; ++ws)
+        for (unsigned wb = 0; wb < 16; ++wb)
+            for (unsigned highest = 0; highest < 16; ++highest) {
+                const unsigned a = window_overflow_frame_by_loop(ws, wb, highest);
+                if (a != xtensa_window_overflow_frame(ws, wb, highest)) ++differ;
+                if (a) ++overflows;
+            }
+    CHECK(differ == 0 && overflows > 0);
+    const u32 junk[] = {0x10000u, 0xffff0000u, 0x80000001u, 0xdeadbeefu};
+    const unsigned bases[] = {16, 17, 31, 255, 0xfffffff0u, 0xffffffffu};
+    for (unsigned j = 0; j < 4; ++j)
+        for (unsigned b = 0; b < 6; ++b)
+            for (unsigned highest = 0; highest < 64; ++highest)
+                CHECK(window_overflow_frame_by_loop(junk[j], bases[b], highest) ==
+                      xtensa_window_overflow_frame(junk[j], bases[b], highest));
+    return true;
+}
+
+bool timer_compare_pair() {
+    /* advance_cycles (inline since 18 Dec 2026) against the loop it replaced: CCOUNT and every
+     * timer interrupt bit, for compares just before, at, after and far from the step, on windowed
+     * and plain cores, over a counter wrap too. */
+    static const unsigned irqs[3] = {6, 15, 16};
+    static const u32 starts[] = {0, 1, 100, 0xfffffff0u, 0xffffffffu};
+    static const u32 steps[] = {0, 1, 4, 16, 1000, 0x80000000u};
+    static const int offsets[] = {-1, 0, 1, 2, 3, 16, 17, 100000};
+    for (unsigned windowed = 0; windowed < 2; ++windowed)
+        for (unsigned s = 0; s < 5; ++s)
+            for (unsigned c = 0; c < 6; ++c)
+                for (unsigned o = 0; o < 8; ++o) {
+                    Bus bus; XtensaCpu cpu(bus, windowed != 0);
+                    cpu.set_special(XT_SR_CCOUNT, starts[s]);
+                    for (unsigned i = 0; i < 3; ++i)
+                        cpu.set_special(240 + i, starts[s] + (u32)offsets[o] + i * 3);
+                    u32 expect = cpu.special(XT_SR_INTERRUPT);
+                    for (unsigned i = 0; i < (windowed ? 3u : 1u); ++i) {
+                        const u32 distance = cpu.special(240 + i) - starts[s];
+                        if (distance && distance <= steps[c]) expect |= 1u << irqs[i];
+                    }
+                    cpu.advance_cycles(steps[c]);
+                    CHECK(cpu.special(XT_SR_CCOUNT) == starts[s] + steps[c]);
+                    CHECK(cpu.special(XT_SR_INTERRUPT) == expect);
+                }
+    return true;
+}
 }
 
 int xtensa_tests() {
     checks=0;
+    if (!window_check_pair() || !timer_compare_pair()) return -1;
     if (!external_registers_and_identity() || !nested_interrupt_returns() || !shared_atomic_counter() || !recursive_window_spills())return -1;
     if (!density() || !arithmetic() || !shifts() || !memory() || !nonbuffered_stores() || !branches_calls_loops() || !special_and_interrupts() || !mac16() || !region_protection() || !chip_alignment_and_exception_level() || !timers_and_irq_delivery() || !synchronous_exceptions() || !chip_instruction_options() || !floating_point() || !windows_and_rom()) return -1;
     printf("All Xtensa CPU tests passed (%d checks).\n",checks);

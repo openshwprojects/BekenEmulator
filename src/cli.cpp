@@ -42,7 +42,7 @@ enum ActId {
     A_BLE_CORE, A_WIFI, A_WIFI_PEER, A_WIFI_SSID, A_WIFI_PASS, A_WIFI_CHANNEL, A_WIFI_MAC,
     A_NET_FORWARD, A_NET_OUT, A_NET_HTTP_GET, A_MQTT_PUBLISH, A_PCAP_IP, A_PCAP, A_SNAPSHOT_SAVE,
     A_SNAPSHOT_AT, A_SNAPSHOT_LOAD, A_GPIO_INPUT, A_ADC, A_DEEP_SLEEP_WAKE, A_KEY, A_CHIP, A_ROM,
-    A_ROM_HLE, A_XTAL_MHZ, A_PSRAM_MB, A_COUNT
+    A_ROM_HLE, A_XTAL_MHZ, A_PSRAM_MB, A_UART_TCP, A_REALTIME, A_INSN_CYCLES, A_ELF, A_BLE_CENTRAL, A_WIFI_AP, A_EFUSE, A_FLASH_SAVE, A_PC_PROFILE, A_ROM_BOOT, A_COUNT
 };
 enum Kind { K_HELP, K_TRUE, K_STORE, K_APPEND, K_POS };
 enum Type { T_STR, T_INT, T_PC };
@@ -151,22 +151,20 @@ void build_parser()
         "model (implies --wifi). ROLE auto: take the opposite role of what "
         "the device does (it beacons -> we join it as a station; it probes "
         "or authenticates -> we are the access point it connects to). "
-        "sta/ap force one. As an access point the peer is open unless "
-        "--wifi-pass makes it WPA2-PSK; as a station it joins open "
-        "networks only.");
+        "sta/ap force one. The peer supports open networks and WPA2-PSK "
+        "in both roles; use --wifi-pass for a protected network.");
     add(A_WIFI_SSID, "--wifi-ssid", 0, K_STORE, T_STR, "SSID",
         "SSID the peer beacons as an access point, or the one it joins as a "
         "station. In the AP role without this, the first SSID the device "
         "probes for is adopted.");
     add(A_WIFI_PASS, "--wifi-pass", 0, K_STORE, T_STR, "PASSPHRASE",
-        "Make the peer's access point WPA2-PSK protected with this "
-        "passphrase instead of open. A paired device that stored a "
-        "protected network will not join an open one of the same name, so "
-        "this is what lets it on. The device must hold the same passphrase: "
-        "the four-way handshake is how each side proves that, and the link "
-        "carries no traffic until it completes.");
+        "WPA2-PSK passphrase: protects the peer's access point in ap mode "
+        "or joins the device's protected access point in sta mode. The "
+        "device must use the same passphrase. The four-way handshake "
+        "must complete before the link carries network traffic.");
     add(A_WIFI_CHANNEL, "--wifi-channel", 0, K_STORE, T_INT, "N",
-        "Channel the peer's access point announces (default 1).");
+        "AP channel or initial station channel (default 1). A station "
+        "follows the channel announced by the device's access point.");
     add(A_WIFI_MAC, "--wifi-mac", 0, K_STORE, T_STR, "MAC",
         "MAC address of the peer (default 02:00:00:00:00:01).");
     add(A_NET_FORWARD, "--net-forward", 0, K_APPEND, T_STR, "LPORT:DPORT",
@@ -239,7 +237,50 @@ void build_parser()
         "Board crystal frequency: ESP8266 supports 24/26/40 MHz (default 26); "
         "ESP32 supports 26/40 MHz (default 40).");
     add(A_PSRAM_MB, "--psram-mb", 0, K_STORE, T_INT, "MIB",
-        "External ESP32 SPI PSRAM capacity: 0 (absent), 2, 4 or 8 MiB. Default: absent.");
+        "External ESP32 / ESP32-S3 PSRAM capacity: 0 (absent), 2, 4 or 8 MiB. "
+        "On the S3 it answers both the quad and the octal (OPI) command set. Default: absent.");
+    add(A_UART_TCP, "--uart-tcp", 0, K_APPEND, T_STR, "PORT:TCP",
+        "Connect an ESP UART (0, 1 or 2) or the ESP32-S3 USB Serial/JTAG port (usb) to a "
+        "TCP listener on 127.0.0.1:TCP. One client at a time: what it sends arrives at the "
+        "UART's configured baud rate, what the UART transmits is sent to it. A bridged "
+        "port is not echoed to the console.");
+    add(A_INSN_CYCLES, "--insn-cycles", 0, K_STORE, T_INT, "N",
+        "ESP: guest clock cycles charged per executed instruction, 1 to 256 (default 1). "
+        "Larger values model a slower CPU, so firmware that spins in a busy loop "
+        "reaches its timed events after fewer emulated instructions. Computation "
+        "then takes N times longer in guest time.");
+    add(A_ELF, "--elf", 0, K_STORE, T_STR, "FILE",
+        "ESP32-S3: the firmware's ELF. Its symbols locate the ESP-IDF Bluetooth "
+        "controller API (esp_bt_controller_*, esp_vhci_host_*); when present, an HCI "
+        "controller model replaces the controller library and the host stack runs "
+        "natively on it.");
+    add(A_BLE_CENTRAL, "--ble-central", 0, K_STORE, T_INT, "TCP",
+        "ESP32-S3 with --elf: a virtual BLE central on 127.0.0.1:TCP, one client at a "
+        "time, newline-separated JSON. Requests: {\"op\":\"connect\"}, "
+        "{\"op\":\"disconnect\",\"reason\":19}, {\"op\":\"l2cap\",\"cid\":4,\"data\":\"HEX\"}, "
+        "{\"op\":\"state\"}. Events: adv, connected, l2cap, disconnected, error.");
+    add(A_WIFI_AP, "--wifi-ap", 0, K_APPEND, T_STR, "SSID:PASSPHRASE",
+        "ESP: an additional access point on the air beside --wifi-peer, so the device "
+        "can run its own AP for one peer (a phone in the sta role) and join this one as a "
+        "station. Split at the first colon; an empty passphrase makes it open. Each has "
+        "its own network, 192.168.2.0/24 for the first, and uses --wifi-channel and "
+        "--net-out like the main peer.");
+    add(A_EFUSE, "--efuse", 0, K_STORE, T_STR, "FILE",
+        "ESP32-S3 eFuse state: loaded from FILE when it exists (a new chip otherwise) and "
+        "written back at exit, so bits burned in one run (flash encryption key, Secure Boot "
+        "digest) are still burned in the next. 352 bytes: BLOCK0..10, 8 little-endian words each.");
+    add(A_FLASH_SAVE, "--flash-save", 0, K_STORE, T_STR, "FILE",
+        "ESP: write the flash, as the firmware left it, to FILE at exit.");
+    add(A_PC_PROFILE, "--pc-profile", 0, K_STORE, T_INT, "N",
+        "ESP: sample the program counter every N instructions and print the hottest "
+        "addresses at exit, grouped by function when --elf gives symbols.");
+    add(A_ROM_BOOT, "--rom-boot", 0, K_TRUE, T_STR, 0,
+        "ESP32-S3 with --rom: power on at the mask ROM's reset vector instead of loading the "
+        "bootloader directly. The ROM loads the bootloader itself, decrypting and verifying "
+        "it when the eFuses enable flash encryption and Secure Boot, as a provisioned chip does.");
+    add(A_REALTIME, "--realtime", 0, K_TRUE, T_STR, 0,
+        "Never let guest time run ahead of host time, so external peers (--uart-tcp, "
+        "network) see the firmware's timeouts at their real length.");
 }
 
 /* ------------------------------------------------- textwrap / formatter */
@@ -1340,6 +1381,49 @@ int cli_main(int argc, char **argv)
             return value_error("--xtal-mhz must be a supported positive crystal frequency.");
         opt.xtal_mhz = (unsigned)ns.num[A_XTAL_MHZ];
     }
+    for (size_t i = 0; i < ns.list[A_UART_TCP].size(); ++i) {
+        const std::string spec = strip(ns.list[A_UART_TCP][i]);
+        const size_t colon = spec.rfind(':');
+        long long tcp = 0;
+        const std::string name = colon == std::string::npos ? std::string() : lower(spec.substr(0, colon));
+        const int index = name == "usb" ? 3 : (name == "0" || name == "1" || name == "2") ? name[0] - '0' : -1;
+        if (index < 0 || !py_int(spec.substr(colon + 1), 10, tcp) || tcp <= 0 || tcp > 65535)
+            return value_error("bad --uart-tcp '" + spec + "' (expected 0, 1, 2 or usb, a colon and a TCP port)");
+        opt.uart_tcp.push_back(std::make_pair(index, (int)tcp));
+    }
+    opt.realtime = ns.flag[A_REALTIME];
+    for (size_t i = 0; i < ns.list[A_WIFI_AP].size(); ++i) {
+        const std::string &spec = ns.list[A_WIFI_AP][i];
+        const size_t colon = spec.find(':');
+        const std::string ssid = spec.substr(0, colon), pass = colon == std::string::npos ? "" : spec.substr(colon + 1);
+        if (ssid.empty() || ssid.size() > 32 || (!pass.empty() && (pass.size() < 8 || pass.size() > 63)))
+            return value_error("bad --wifi-ap '" + spec + "' (SSID of 1 to 32 bytes, optional 8 to 63 character passphrase)");
+        opt.wifi_aps.push_back(std::make_pair(ssid, pass));
+    }
+    opt.wifi_ap_channel = ns.given[A_WIFI_CHANNEL] ? (int)ns.num[A_WIFI_CHANNEL] : 1;
+    opt.wifi_ap_net_out = ns.flag[A_NET_OUT];
+    opt.elf_path = ns.str[A_ELF];
+    opt.efuse_path = ns.str[A_EFUSE];
+    opt.rom_boot = ns.flag[A_ROM_BOOT];
+    if (opt.rom_boot && ns.str[A_ROM].empty())
+        return value_error("--rom-boot needs --rom (the mask ROM does the booting).");
+    if (ns.given[A_PC_PROFILE]) {
+        if (ns.num[A_PC_PROFILE] <= 0) return value_error("--pc-profile must be a positive instruction count.");
+        opt.pc_profile = (u64)ns.num[A_PC_PROFILE];
+    }
+    opt.flash_save_path = ns.str[A_FLASH_SAVE];
+    if (ns.given[A_BLE_CENTRAL]) {
+        if (ns.num[A_BLE_CENTRAL] <= 0 || ns.num[A_BLE_CENTRAL] > 65535)
+            return value_error("--ble-central must be a TCP port.");
+        if (opt.elf_path.empty())
+            return value_error("--ble-central needs --elf (the controller model is found by symbol).");
+        opt.ble_central_port = (int)ns.num[A_BLE_CENTRAL];
+    }
+    if (ns.given[A_INSN_CYCLES]) {
+        if (ns.num[A_INSN_CYCLES] < 1 || ns.num[A_INSN_CYCLES] > 256)
+            return value_error("--insn-cycles must be between 1 and 256.");
+        opt.insn_cycles = (unsigned)ns.num[A_INSN_CYCLES];
+    }
     opt.with_boot = ns.flag[A_WITH_BOOT];
     opt.only_uart = ns.flag[A_ONLY_UART];
     opt.uart1_hex = ns.flag[A_UART1_HEX];
@@ -1353,7 +1437,7 @@ int cli_main(int argc, char **argv)
     opt.tuyamcu_raw = ns.flag[A_TUYAMCU_RAW];
     opt.xvr_selfclear = ns.flag[A_XVR_SELFCLEAR];
     opt.ble_core = ns.flag[A_BLE_CORE] ? 1 : -1;
-    opt.wifi = ns.flag[A_WIFI] || want_peer;
+    opt.wifi = ns.flag[A_WIFI] || want_peer || !opt.wifi_aps.empty();
 
     void (*logf)(const std::string &) = opt.only_uart ? 0 : cli_log;
     std::string etype;
@@ -1459,8 +1543,16 @@ int cli_main(int argc, char **argv)
     }
     g_running = backend;
     signal(SIGINT, on_sigint);
+#ifdef SIGBREAK
+    /* Windows: Ctrl+Break, the only console event a parent can send to a child
+     * started in its own process group. Same clean stop as Ctrl+C. */
+    signal(SIGBREAK, on_sigint);
+#endif
     backend->run(true);
     signal(SIGINT, SIG_DFL);
+#ifdef SIGBREAK
+    signal(SIGBREAK, SIG_DFL);
+#endif
     g_running = 0;
     return !emu && backend->status().faulted ? 1 : 0;
 }

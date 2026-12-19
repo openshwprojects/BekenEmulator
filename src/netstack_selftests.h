@@ -1249,6 +1249,85 @@ static int netstack_selftests_body() {
             sleep_ms(20);
         }
         ncheck(got == "hello device", "host reply relayed back to the device");
+
+        nsection("== --net-out: opaque TLS records and a small guest receive window ==");
+        /* Split TLS-looking binary records across guest TCP segments, including
+         * within the record header. The relay must not parse, terminate or
+         * replace TLS; encryption and HTTP belong to the guest and remote host. */
+        Bytes record_body;
+        for (int i = 0; i < 32; ++i) record_body += byte_range(0, 256);
+        Bytes request = NSB("\x16\x03\x03") + be16(4096) + record_body.substr(0, 4096)
+                      + NSB("\x17\x03\x03") + be16(4096) + record_body.substr(4096);
+        u32 device_seq = rc->rcv_nxt;
+        for (size_t off = 0; off < request.size();) {
+            size_t count = off == 0 ? 2 : std::min((size_t)113, request.size() - off);
+            device_seq = dev_send(gw, rc, lo, port, 5555, device_seq,
+                                  request.substr(off, count), TCP_ACK | TCP_PSH, 31);
+            off += count;
+        }
+        Bytes host_request;
+        deadline = mono_time() + 5;
+        while (mono_time() < deadline && host_request.size() < request.size()) {
+            n = sock_recv(peer, buf, sizeof(buf));
+            if (n > 0) host_request.append(buf, n);
+            else if (n == -1) sleep_ms(10);
+            else break;
+        }
+        ncheck(host_request == request, "fragmented TLS records reach the host byte-for-byte, including NUL and high bytes");
+        ncheck(rc->kind == "relay" && rc->tls == 0 && rc->proto.empty() && rc->captured.empty(),
+               "online TLS uses the socket relay without an offline TLS responder");
+
+        Bytes response = NSB("\x17\x03\x03") + be16((u16)record_body.size()) + record_body;
+        const u32 response_seq = rc->snd_nxt;
+        const size_t response_from = out4.size();
+        ncheck(sock_send_all(peer, response), "host sends a binary TLS record larger than the guest receive window");
+        sock_shutdown_wr(peer);
+        bool host_eof = false;
+        deadline = mono_time() + 5;
+        while (mono_time() < deadline && !host_eof) {
+            /* Freeze guest time here: this checks window flow control, not
+             * retransmission of an intentionally unacknowledged segment. */
+            gw.tick(2000000);
+            { ScopedLock lk(gw.io_->lock); host_eof = rc->host_closed; }
+            if (!host_eof) sleep_ms(10);
+        }
+        gw.tick(2000000);
+        Bytes held = joined_payload(segs(out4, 5555, response_from), port);
+        ncheck(host_eof && held == response.substr(0, 31),
+               "the relay buffers the host response and honors the guest's 31-byte receive window");
+        const size_t held_frames = out4.size();
+        for (int i = 0; i < 20; ++i) gw.tick(2000000);
+        ncheck(out4.size() == held_frames,
+               "the relay waits for guest ACKs and does not send FIN while response bytes remain");
+
+        Bytes guest_response;
+        size_t frame_cursor = response_from;
+        bool ordered = true, saw_fin = false, premature_fin = false;
+        deadline = mono_time() + 5;
+        while (mono_time() < deadline && !saw_fin && ordered) {
+            std::vector<NsSeg> received = segs(out4, 5555, frame_cursor);
+            frame_cursor = out4.size();
+            for (size_t i = 0; i < received.size(); ++i) {
+                const NsSeg &s = received[i];
+                if (!s.p.empty()) {
+                    if (s.seq != response_seq + (u32)guest_response.size()) { ordered = false; break; }
+                    guest_response += s.p;
+                    gw.input(eth_frame(gw.mac_, dev_mac, ETH_IP,
+                        tcp_segment(gw.device_ip_, lo, 5555, port, device_seq,
+                                    response_seq + (u32)guest_response.size(), TCP_ACK, 31)));
+                }
+                if (s.flags & TCP_FIN) {
+                    saw_fin = true;
+                    premature_fin = guest_response.size() != response.size()
+                                 || s.seq != response_seq + (u32)response.size();
+                }
+            }
+            gw.tick(2000000);
+        }
+        ncheck(ordered && guest_response == response,
+               "guest ACKs release the complete binary response in order without changing TLS bytes");
+        ncheck(saw_fin && !premature_fin,
+               "host EOF becomes guest FIN only after the complete TLS response is acknowledged");
         sock_close(peer); sock_close(srv);
 
         nsection("== --net-out: DNS through the host resolver, UDP relayed both ways ==");

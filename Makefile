@@ -91,6 +91,9 @@ ESP_SHARED_SRC := \
     src/esp/esp_wifi.cpp \
     src/esp/esp_wifi_receiver.cpp \
     src/esp/esp_wifi_crypto.cpp \
+    src/esp/esp_vhci.cpp \
+    src/esp/esp_ble_hci.cpp \
+    src/esp/esp_symbols.cpp \
     src/esp/esp_rf_math.cpp \
     src/esp/esp_frc_timers.cpp \
     src/esp/esp_rom.cpp \
@@ -120,6 +123,13 @@ ESP32_SRC := \
 
 ESP32S3_SRC := \
     src/esp32s3/esp32s3_interrupts.cpp \
+    src/esp32s3/esp32s3_wifi_dma.cpp \
+    src/esp32s3/esp32s3_tsf.cpp \
+    src/esp32s3/esp32s3_crypto.cpp \
+    src/esp32s3/esp32s3_i2c.cpp \
+    src/esp32s3/esp32s3_twai.cpp \
+    src/esp32s3/esp32s3_flash_crypt.cpp \
+    src/esp32s3/esp32s3_efuse.cpp \
     src/esp32s3/esp32s3_mmio.cpp
 
 ESP8266_SRC := \
@@ -226,7 +236,9 @@ UNIT_SRC := \
     tests/test_wpa2_tkip.cpp \
     tests/test_wpa2_supplicant.cpp \
     tests/esp/test_esp_rf_math.cpp \
-    tests/esp32s3/test_esp32s3.cpp
+    tests/esp32s3/test_esp32s3.cpp \
+    tests/esp32s3/test_esp32s3_tsf.cpp \
+    tests/esp32s3/test_esp32s3_mmu.cpp
 
 UNIT_OBJ := $(patsubst %.cpp,$(BUILD)/%.o,$(UNIT_SRC))
 

@@ -55,7 +55,7 @@ struct FloatEnvironment {
 XtensaCpu::XtensaCpu(XtensaBus &bus, bool windowed)
     : bus_(bus), windowed_(windowed), processor_id_(windowed?0xcdcd:0),
       config_id0_(windowed ? 0xc2bcfffeu : 0xc28cdafau),
-      config_id1_(windowed ? 0x1cc5fe96u : 0x1082b6f6u) { reset(0); }
+      config_id1_(windowed ? 0x1cc5fe96u : 0x1082b6f6u), insn_cycles_(1) { reset(0); }
 
 void XtensaCpu::reset(u32 pc) {
     memset(ar_, 0, sizeof(ar_));
@@ -223,7 +223,7 @@ void XtensaCpu::set_irq(unsigned index, bool active) {
     else sr_[XT_SR_INTERRUPT] &= ~(1u << index);
 }
 
-bool XtensaCpu::service_interrupts() {
+bool XtensaCpu::service_pending_interrupts() {
     const unsigned nmi = windowed_ ? 7 : 3;
     const u32 pending = sr_[XT_SR_INTERRUPT] & sr_[XT_SR_INTENABLE];
     if(!pending && !(sr_[XT_SR_INTERRUPT]&(1u<<14)))return false;
@@ -240,15 +240,6 @@ bool XtensaCpu::service_interrupts() {
     if (!interrupt(level,sr_[XT_SR_VECBASE]+vector)) return false;
     if (level == nmi) sr_[XT_SR_INTERRUPT] &= ~(1u << 14);
     return true;
-}
-
-void XtensaCpu::advance_cycles(u32 cycles) {
-    const u32 previous = sr_[XT_SR_CCOUNT];
-    sr_[XT_SR_CCOUNT] += cycles;
-    for (unsigned i=0; i<(windowed_ ? 3u : 1u); ++i) {
-        const u32 distance = sr_[240+i]-previous;
-        if (distance && distance <= cycles) sr_[XT_SR_INTERRUPT] |= 1u << timer_irqs[i];
-    }
 }
 
 bool XtensaCpu::cycles_to_next_timer(u32 &cycles) const {
@@ -299,22 +290,17 @@ void XtensaCpu::call(unsigned increment, u32 return_pc) {
 }
 
 /* Window exceptions execute the firmware's real spill/fill vectors. The
- * physical register file is never silently expanded or auto-saved. */
-bool XtensaCpu::check_window(unsigned highest) {
-    if (!windowed_ || (sr_[XT_SR_PS] & (PS_WOE | PS_EXCM)) != PS_WOE) return true;
+ * physical register file is never silently expanded or auto-saved.
+ * (check_window, inline in the header, found frame n marked: the overflow exception.) */
+bool XtensaCpu::window_overflow(unsigned n) {
     const unsigned wb = sr_[XT_SR_WINDOWBASE];
-    for (unsigned n = 1; n <= highest / 4; ++n) {
-        if (sr_[XT_SR_WINDOWSTART] & (1u << ((wb + n) & 15))) {
-            unsigned distance = 1;
-            while (distance < 3 && !(sr_[XT_SR_WINDOWSTART] & (1u << ((wb + n + distance) & 15)))) ++distance;
-            sr_[XT_SR_WINDOWBASE] = (wb + n) & 15;
-            sr_[XT_SR_PS] = (sr_[XT_SR_PS] & ~0xf00u) | (wb << 8) | PS_EXCM;
-            sr_[XT_SR_EPC1] = pc_;
-            pc_ = sr_[XT_SR_VECBASE] + (distance - 1) * 0x80;
-            return false;
-        }
-    }
-    return true;
+    unsigned distance = 1;
+    while (distance < 3 && !(sr_[XT_SR_WINDOWSTART] & (1u << ((wb + n + distance) & 15)))) ++distance;
+    sr_[XT_SR_WINDOWBASE] = (wb + n) & 15;
+    sr_[XT_SR_PS] = (sr_[XT_SR_PS] & ~0xf00u) | (wb << 8) | PS_EXCM;
+    sr_[XT_SR_EPC1] = pc_;
+    pc_ = sr_[XT_SR_VECBASE] + (distance - 1) * 0x80;
+    return false;
 }
 
 XtensaResult XtensaCpu::retw(u32 &next) {
@@ -361,7 +347,7 @@ XtensaResult XtensaCpu::step() {
     const XtensaResult result = execute(instruction_, length, next, jump);
     if (result != XTENSA_OK && result != XTENSA_WAIT) return result;
     ++instructions_;
-    advance_cycles(1);
+    advance_cycles(insn_cycles_);
     if (!jump && !(sr_[XT_SR_PS] & PS_EXCM) && next == sr_[XT_SR_LEND] && sr_[XT_SR_LCOUNT]) {
         --sr_[XT_SR_LCOUNT]; next = sr_[XT_SR_LBEG];
     }

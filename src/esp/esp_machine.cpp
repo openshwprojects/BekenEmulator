@@ -571,7 +571,13 @@ EspMachine::EspMachine(esp::Chip chip)
       delay_us_(0), clock_origin_instructions_(0), clock_skipped_cycles_(0), apb_origin_ticks_(0), apb_origin_delay_us_(0), rtc_wake_us_(0), rtc_calibration_us_(0), esp8266_timer_check_ticks_(0), rtc_check_apb_ticks_(0), rtc_check_us_(0), cpu_mhz_(80), xtal_mhz_(chip==esp::CHIP_ESP8266?26:40), flash_window_(0), random_(1),
       cache_enabled_(true), rom_hle_(false), stopped_(XTENSA_OK)
 {
-    bluetooth_event_us_=~u64(0);ble_enabled_=false;
+    usb_console_=false;insn_cycles_=1;s3_gate_cycles_=0;region_hint_=~size_t(0);
+    s3_decrypt_=false;efuse_generation_=0;
+    s3_crypt_.attach(&flash_);
+    ble_hci_=0;vhci_callbacks_=0;bt_status_=0;
+    for(unsigned i=0;i<32;++i)hook_filter_[i]=0;
+    bluetooth_event_us_=s3_tsf_event_us_=~u64(0);ble_enabled_=false;
+    invalidate_esp32s3_mmu();
     if(chip_==esp::CHIP_ESP32S3) {
         cpu_.set_config_ids(0xc2f0fffeu,0x23090f1fu);
         cpu1_.set_config_ids(0xc2f0fffeu,0x23090f1fu);
@@ -601,6 +607,7 @@ bool EspMachine::set_psram_size(unsigned bytes)
 void EspMachine::initialize_memory()
 {
     regions_.clear();
+    region_hint_ = ~size_t(0);
     const MemoryRange *ranges = chip_ == esp::CHIP_ESP32S3 ? esp32s3_ram :
                                 (chip_ == esp::CHIP_ESP32 ? esp32_ram : esp8266_ram);
     size_t n = chip_ == esp::CHIP_ESP32S3 ? sizeof(esp32s3_ram)/sizeof(esp32s3_ram[0]) :
@@ -609,6 +616,8 @@ void EspMachine::initialize_memory()
     for (size_t i=0; i<n; ++i)
         regions_.push_back(Region(ranges[i].base, ranges[i].size, true, ranges[i].executable,
             chip_==esp::CHIP_ESP32 && ranges[i].base==0x400c0000?1:3)); /* ESP32 RTC FAST: PRO only */
+    if(chip_==esp::CHIP_ESP32S3)
+        regions_.push_back(Region(VHCI_BUFFER,VHCI_BUFFER_SIZE,true,false,3));
     if(chip_==esp::CHIP_ESP8266) {
         esp8266_rom_phy::initialize(regions_[0].bytes);
         Region bridge(esp8266_rom_phy::BRIDGE_BASE,0,false,true);
@@ -668,11 +677,23 @@ EspMachine::Region *EspMachine::region(u32 address, unsigned size)
         if (!esp32s3_translate(address, size, false, address)) return 0;
     } else if (chip_ == esp::CHIP_ESP32 && address >= 0x3ff80000 && address < 0x3ff82000)
         address = 0x400c0000 + (address - 0x3ff80000);
-    for (size_t i=0; i<regions_.size(); ++i) {
-        Region &r = regions_[i];
+    if (region_hint_ < regions_.size()) {
+        Region &r = regions_[region_hint_];
         if ((r.core_mask & (1u << active_core_)) && address >= r.base &&
             (u64)address + size <= (u64)r.base + r.bytes.size())
             return &r;
+    }
+    for (size_t i=0; i<regions_.size(); ++i) {
+        Region &r = regions_[i];
+        if ((r.core_mask & (1u << active_core_)) && address >= r.base &&
+            (u64)address + size <= (u64)r.base + r.bytes.size()) {
+            bool overlapped = false;
+            for (size_t j=0; j<i && !overlapped; ++j)
+                overlapped = (u64)regions_[j].base < (u64)r.base + r.bytes.size() &&
+                             (u64)r.base < (u64)regions_[j].base + regions_[j].bytes.size();
+            if (!overlapped && r.core_mask == 3u) region_hint_ = i;
+            return &r;
+        }
     }
     return 0;
 }
@@ -725,6 +746,7 @@ bool EspMachine::load_segment(const esp::Segment &s, std::string *error)
         mapped.bytes = s.data;
         mapped.flash_mapped = true;
         regions_.push_back(mapped);
+        region_hint_ = ~size_t(0);
         return true;
     }
     Region *r = region(s.address, (unsigned)s.data.size());
@@ -743,6 +765,64 @@ bool EspMachine::load_segment(const esp::Segment &s, std::string *error)
     return true;
 }
 
+void EspMachine::reset_to_flash(const Bytes &flash)
+{
+    initialize_memory();
+    registers_.clear();
+    invalidate_esp32s3_mmu();
+    ledc_.reset();
+    for(unsigned i=0;i<2;++i){i2c_[i].reset();s3_i2c_[i].reset();}
+    s3_twai_.reset();
+    for(unsigned i=0;i<2;++i)spi_[i].reset();
+    hspi_.reset();
+    adc_.reset(true);
+    wifi_dma_.reset();
+    wifi_tx_.reset();
+    s3_wifi_tx_.reset();
+    ble_tx_.reset();
+    bluetooth_event_us_=s3_tsf_event_us_=~u64(0);ble_enabled_=false;
+    gpio_external_.clear();
+    gpio_levels_=0;
+    gpio_pwm_pins_=0;gpio_pwm_next_apb_=gpio_pwm_next_us_=~u64(0);
+    usb_tx_.clear();
+    console_.clear();usb_console_=false;
+    usb_rx_.clear();
+    for (unsigned i=0;i<3;++i) uarts_[i].reset(chip_==esp::CHIP_ESP32,false,chip_==esp::CHIP_ESP32S3);
+    diagnostic_.clear(); flash_ = flash;
+    s3_crypt_.reset_engine();
+    s3_efuse_.load();
+    sync_esp32s3_efuse();
+    s3_crypt_.invalidate_all();
+    psram_.assign(psram_.size(),'\0');
+    active_core_=next_core_=0; app_reset_=true; retired_cpu_instructions_=0;
+    core_controls_dirty_=true;app_clocked_=false;available_cores_=1;
+    reset_domain_=RESET_NONE;reset_mask_=reset_reason_=reset_count_=0;rtc_epoch_us_=0;
+    putc1_=0;output_stack_.clear();
+    rom_calls_=delay_us_=clock_origin_instructions_=clock_skipped_cycles_=0; s3_gate_cycles_=0; cpu_mhz_=80; flash_window_=0; random_=1;
+    apb_origin_ticks_=apb_origin_delay_us_=0;
+    rtc_wake_us_=rtc_calibration_us_=esp8266_timer_check_ticks_=0;
+    rtc_check_apb_ticks_=rtc_check_us_=0;
+    cache_enabled_=true; stopped_=XTENSA_OK;
+}
+
+bool EspMachine::power_on_from_rom(const Bytes &flash, std::string *error)
+{
+    if (chip_ != esp::CHIP_ESP32S3) {
+        if (error) *error = "a power-on through the mask ROM is implemented for the ESP32-S3";
+        return false;
+    }
+    reset_to_flash(flash);
+    has_loaded_image_ = false;
+    loaded_bootloader_ = true;
+    /* A power-on reset of both cores: the ROM runs from its reset vector,
+     * loads the bootloader from flash and, when the eFuses say so, decrypts
+     * and verifies it. */
+    request_reset(RESET_RTC, 3u, 1u);
+    cpu_.reset(0x40000400u);
+    cpu1_.reset(0x40000400u);
+    return true;
+}
+
 bool EspMachine::load(const Bytes &flash, const esp::FlashImage &layout,
                       bool bootloader, std::string *error)
 {
@@ -756,34 +836,7 @@ bool EspMachine::load(const Bytes &flash, const esp::FlashImage &layout,
         if (error) *error = bootloader ? "ESP bootloader image is absent" : "ESP application image is absent";
         return false;
     }
-    initialize_memory();
-    registers_.clear();
-    ledc_.reset();
-    for(unsigned i=0;i<2;++i)i2c_[i].reset();
-    for(unsigned i=0;i<2;++i)spi_[i].reset();
-    hspi_.reset();
-    adc_.reset(true);
-    wifi_dma_.reset();
-    wifi_tx_.reset();
-    ble_tx_.reset();
-    bluetooth_event_us_=~u64(0);ble_enabled_=false;
-    gpio_external_.clear();
-    gpio_levels_=0;
-    gpio_pwm_pins_=0;gpio_pwm_next_apb_=gpio_pwm_next_us_=~u64(0);
-    usb_tx_.clear();
-    usb_rx_.clear();
-    for (unsigned i=0;i<3;++i) uarts_[i].reset(chip_==esp::CHIP_ESP32,false,chip_==esp::CHIP_ESP32S3);
-    diagnostic_.clear(); flash_ = flash;
-    psram_.assign(psram_.size(),'\0');
-    active_core_=next_core_=0; app_reset_=true; retired_cpu_instructions_=0;
-    core_controls_dirty_=true;app_clocked_=false;available_cores_=1;
-    reset_domain_=RESET_NONE;reset_mask_=reset_reason_=reset_count_=0;rtc_epoch_us_=0;
-    putc1_=0;output_stack_.clear();
-    rom_calls_=delay_us_=clock_origin_instructions_=clock_skipped_cycles_=0; cpu_mhz_=80; flash_window_=0; random_=1;
-    apb_origin_ticks_=apb_origin_delay_us_=0;
-    rtc_wake_us_=rtc_calibration_us_=esp8266_timer_check_ticks_=0;
-    rtc_check_apb_ticks_=rtc_check_us_=0;
-    cache_enabled_=true; stopped_=XTENSA_OK;
+    reset_to_flash(flash);
     const esp::Image &image=layout.images[index];
     loaded_image_=image;has_loaded_image_=true;loaded_bootloader_=bootloader;
     for (size_t i=0; i<image.segments.size(); ++i)
@@ -917,6 +970,7 @@ bool EspMachine::uart_address(u32 address, unsigned &index, u32 &offset) const
 
 bool EspMachine::mmio_read(u32 address,u32 &value)
 {
+    s3_gate_cycles_=0;
     if(chip_==esp::CHIP_ESP32 && address>=0x60000000u && address<0x60040000u)
         address=address-0x60000000u+0x3ff40000u;
     if(chip_==esp::CHIP_ESP32S3 && s3_interrupts_.handles(address))
@@ -943,6 +997,7 @@ bool EspMachine::mmio_read(u32 address,u32 &value)
 
 bool EspMachine::mmio_write(u32 address,u32 value)
 {
+    s3_gate_cycles_=0;
     if(chip_==esp::CHIP_ESP32 && address>=0x60000000u && address<0x60040000u)
         address=address-0x60000000u+0x3ff40000u;
     if(chip_==esp::CHIP_ESP32 &&
@@ -981,9 +1036,12 @@ bool EspMachine::fetch_instruction(u32 address,u32 &opcode,unsigned &length,u32 
             if(offset+3<=flash_.size())bytes=(const u8 *)flash_.data()+(size_t)offset;
         }
     } else if(chip_==esp::CHIP_ESP32S3) {
-        bytes=esp32s3_mmu_fetch(address);
+        /* initialize_memory keeps shared SRAM at region 0. ROM loads and
+         * reset image reloads only replace later, non-writable regions. */
+        if(address>=0x40370000u && address<=0x403dfffdu)
+            bytes=(const u8 *)regions_[0].bytes.data()+address-0x40370000u;
+        else bytes=esp32s3_mmu_fetch(address);
         if(!bytes && ((address>=0x40000000u && address<=0x4005fffdu) ||
-                      (address>=0x40370000u && address<=0x403dfffdu) ||
                       (address>=0x50000000u && address<=0x50001ffdu) ||
                       (address>=0x600fe000u && address<=0x600ffffdu))) {
             Region *r=region(address,3);
@@ -1017,6 +1075,18 @@ bool EspMachine::fetch_instruction(u32 address,u32 &opcode,unsigned &length,u32 
 
 bool EspMachine::read(u32 address,unsigned size,u32 &value,bool instruction)
 {
+    if(chip_==esp::CHIP_ESP32S3 && (size==1 || size==2 || size==3 || size==4)) {
+        const u8 *p=0;
+        if(!instruction && address>=0x3fc88000u && (u64)address+size<=0x3fd00000ull)
+            p=(const u8 *)regions_[0].bytes.data()+0x8000u+(address-0x3fc88000u);
+        else if(address>=0x40370000u && (u64)address+size<=0x403e0000ull)
+            p=(const u8 *)regions_[0].bytes.data()+(address-0x40370000u);
+        if(p) {
+            value=0;
+            for(unsigned i=0;i<size;++i)value|=u32(p[i])<<(i*8);
+            return true;
+        }
+    }
     if(chip_==esp::CHIP_ESP8266 && (size==1 || size==2 || size==3 || size==4)) {
         if(!instruction && address>=0x3ffe8000u && (u64)address+size<=0x40000000ull) {
             value=0;
@@ -1124,6 +1194,15 @@ bool EspMachine::read(u32 address,unsigned size,u32 &value,bool instruction)
     const bool uart_byte=size==1 &&
         ((uart_address(address,uart_index,uart_offset) && uart_offset==0) ||
          (chip_==esp::CHIP_ESP32S3 && address==0x60038000u));
+    /* The ESP32-S3 eFuse registers have no read side effects; ROM code copies
+     * them with byte loads (memcpy of a key digest). */
+    if(!instruction && chip_==esp::CHIP_ESP32S3 && size<4 && address>=0x60007000u && address<0x60007200u &&
+       (address&3u)+size<=4u) {
+        u32 word=0;
+        if(!mmio_read(address&~3u,word))return false;
+        value=(word>>((address&3u)*8))&(size==1?0xffu:0xffffu);
+        return true;
+    }
     if (!instruction && ((size==4 && !(address&3)) || uart_byte)) {
         diagnostic_.clear();
         if(mmio_read(address,value))return true;
@@ -1136,6 +1215,17 @@ bool EspMachine::read(u32 address,unsigned size,u32 &value,bool instruction)
 
 bool EspMachine::write(u32 address,unsigned size,u32 value)
 {
+    if(chip_==esp::CHIP_ESP32S3 && (size==1 || size==2 || size==4)) {
+        char *p=0;
+        if(address>=0x3fc88000u && (u64)address+size<=0x3fd00000ull)
+            p=&regions_[0].bytes[0x8000u+(address-0x3fc88000u)];
+        else if(address>=0x40370000u && (u64)address+size<=0x403e0000ull)
+            p=&regions_[0].bytes[address-0x40370000u];
+        if(p) {
+            for(unsigned i=0;i<size;++i)p[i]=(char)(value>>(i*8));
+            return true;
+        }
+    }
     if(chip_==esp::CHIP_ESP8266 && (size==1 || size==2 || size==4)) {
         if(address>=0x3ffe8000u && (u64)address+size<=0x40000000ull) {
             char *p=&regions_[0].bytes[address-0x3ffe8000u];
@@ -1209,16 +1299,29 @@ bool EspMachine::write(u32 address,unsigned size,u32 value)
 const std::string &EspMachine::uart(unsigned index) const
 {
     static const std::string empty;
+    /* ESP32-S3 console: UART0 until the USB Serial/JTAG port first prints;
+     * from then on the USB stream, which also carries the secondary console. */
+    if(index==0 && chip_==esp::CHIP_ESP32S3) return console_;
     if(index==0)
         return usb_tx_.size()>uarts_[0].output().size()?usb_tx_:uarts_[0].output();
     return index<((chip_==esp::CHIP_ESP32 || chip_==esp::CHIP_ESP32S3)?3u:2u) ? uarts_[index].output() : empty;
 }
 
+const std::string &EspMachine::uart_output(unsigned index) const
+{
+    static const std::string empty;
+    return index<((chip_==esp::CHIP_ESP32 || chip_==esp::CHIP_ESP32S3)?3u:2u) ? uarts_[index].output() : empty;
+}
+
 void EspMachine::receive_usb_serial(const Bytes &data)
 {
+    s3_gate_cycles_=0;
     if(chip_!=esp::CHIP_ESP32S3 || data.empty())return;
+    /* A USB host is flow-controlled: what the device has not read yet waits on the host's side
+       (the endpoint NAKs), none of it is lost. The bound only keeps a device that never reads
+       from eating memory. */
     for(size_t i=0;i<data.size();++i) {
-        if(usb_rx_.size()<256)usb_rx_.push_back((u8)data[i]);
+        if(usb_rx_.size()<(1u<<20))usb_rx_.push_back((u8)data[i]);
     }
     if(!usb_rx_.empty()) {
         const u32 raw=(registers_.count(0x60038008u)?registers_[0x60038008u]:8u)|4u;
@@ -1229,6 +1332,7 @@ void EspMachine::receive_usb_serial(const Bytes &data)
 
 void EspMachine::receive_uart(unsigned index,const Bytes &data)
 {
+    s3_gate_cycles_=0;
     if(index>=((chip_==esp::CHIP_ESP32 || chip_==esp::CHIP_ESP32S3)?3u:2u))return;
     uarts_[index].receive(data,esp32_apb_ticks(),apb_frequency());
     update_uart_interrupts();
@@ -1236,10 +1340,21 @@ void EspMachine::receive_uart(unsigned index,const Bytes &data)
         receive_usb_serial(data);
 }
 
+void EspMachine::receive_uart_line(unsigned index,const Bytes &data)
+{
+    s3_gate_cycles_=0;
+    if(index>=((chip_==esp::CHIP_ESP32 || chip_==esp::CHIP_ESP32S3)?3u:2u))return;
+    uarts_[index].receive_line(data,esp32_apb_ticks(),apb_frequency());
+    update_uart_interrupts();
+}
+
 void EspMachine::uart_transmit(unsigned index,u8 byte)
 {
     if(index>=((chip_==esp::CHIP_ESP32 || chip_==esp::CHIP_ESP32S3)?3u:2u))return;
+    const size_t before=uarts_[index].output().size();
     uarts_[index].transmit(byte,esp32_apb_ticks(),apb_frequency());
+    if(index==0 && chip_==esp::CHIP_ESP32S3 && !usb_console_ && uarts_[index].output().size()!=before)
+        console_+=(char)byte;
     update_uart_interrupts();
 }
 
@@ -1247,9 +1362,16 @@ void EspMachine::advance_uart_interrupts()
 {
     // Bus operations already publish FIFO and mask changes. Only a pending
     // receive timeout can change a UART interrupt as CPU time advances.
-    if(uarts_[0].has_pending_timeout() || uarts_[1].has_pending_timeout() ||
-       ((chip_==esp::CHIP_ESP32 || chip_==esp::CHIP_ESP32S3) && uarts_[2].has_pending_timeout()))
-        update_uart_interrupts();
+    const unsigned count=(chip_==esp::CHIP_ESP32 || chip_==esp::CHIP_ESP32S3)?3u:2u;
+    bool changed=false;
+    for(unsigned i=0;i<count;++i) {
+        if(uarts_[i].has_pending_line()) {
+            uarts_[i].advance(esp32_apb_ticks(),apb_frequency());
+            changed=true;
+        }
+        if(uarts_[i].has_pending_timeout()) changed=true;
+    }
+    if(changed) update_uart_interrupts();
 }
 
 void EspMachine::update_uart_interrupts()
@@ -1294,12 +1416,43 @@ u32 EspMachine::register_value(u32 address) const
 }
 
 u64 EspMachine::elapsed_us() const {
-    return delay_us_+(cpu_instructions()-clock_origin_instructions_+clock_skipped_cycles_)/cpu_mhz_;
+    const u64 cycles=elapsed_cycles();
+    switch(cpu_mhz_) {
+    case 80u:return delay_us_+cycles/80u;
+    case 160u:return delay_us_+cycles/160u;
+    case 240u:return delay_us_+cycles/240u;
+    }
+    return delay_us_+cycles/cpu_mhz_;
+}
+
+bool EspMachine::set_instruction_cycles(unsigned cycles)
+{
+    if(!cycles || cycles>256)return false;
+    /* Rebase so the elapsed time already accumulated is unchanged. */
+    delay_us_=elapsed_us();
+    const u64 remainder=elapsed_cycles()%cpu_mhz_;
+    clock_origin_instructions_=cpu_instructions();
+    clock_skipped_cycles_=remainder;
+    insn_cycles_=cycles;
+    cpu_.set_instruction_cycles(cycles);
+    cpu1_.set_instruction_cycles(cycles);
+    s3_gate_cycles_=0;
+    return true;
+}
+
+bool EspMachine::cycles_for_us(u64 us,u64 &cycles) const
+{
+    if(us>~u64(0)/cpu_mhz_)return false;
+    const u64 fraction=elapsed_cycles()%cpu_mhz_;
+    cycles=us*cpu_mhz_;
+    cycles=cycles>fraction?cycles-fraction:1;
+    return true;
 }
 
 void EspMachine::set_cpu_frequency(u32 mhz)
 {
     if(!mhz || mhz==cpu_mhz_)return;
+    s3_gate_cycles_=0;
     const u64 apb_ticks=esp32_apb_ticks();
     update_esp32_interrupts();
     update_esp32s3_interrupts();

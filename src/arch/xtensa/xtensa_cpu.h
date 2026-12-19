@@ -36,6 +36,24 @@ enum XtensaSpecial {
     XT_SR_EXCCAUSE = 232, XT_SR_CCOUNT = 234, XT_SR_PRID = 235, XT_SR_EXCVADDR = 238
 };
 
+/* Window overflow check of an instruction that names registers up to a`highest`: the first n in
+ * 1..highest/4 whose frame (windowbase+n) mod 16 is marked in windowstart, 0 when none is.
+ * (XtensaCpu::check_window; pure, so its unit test can hold it to the frame-by-frame loop.)
+ * One test for all the frames instead of a loop per frame: WINDOWSTART's 16 bits twice over,
+ * shifted so frame windowbase+1 is bit 0 and masked to the frames asked about; the lowest bit set
+ * is the n the frame-by-frame loop stops at. */
+inline unsigned xtensa_window_overflow_frame(u32 windowstart, unsigned windowbase, unsigned highest) {
+    const unsigned frames = highest / 4;
+    if (!frames) return 0;
+    const u32 ws = windowstart & 0xffffu;
+    u32 ahead = (ws | (ws << 16)) >> ((windowbase + 1) & 15);
+    ahead &= frames < 16 ? (1u << frames) - 1 : 0xffffu;
+    if (!ahead) return 0;
+    unsigned n = 1;
+    while (!(ahead & 1u)) { ahead >>= 1; ++n; }
+    return n;
+}
+
 class XtensaCpu {
 public:
     explicit XtensaCpu(XtensaBus &bus, bool windowed = false);
@@ -60,6 +78,7 @@ public:
     bool windowed() const { return windowed_; }
     /* ROM interception happens before the callee ENTRY instruction. */
     u32 rom_argument(unsigned index) const;
+    void set_instruction_cycles(u32 cycles) { insn_cycles_ = cycles ? cycles : 1; }
     void rom_return(u32 value);
     unsigned pending_call_increment() const { return pending_call_; }
     /* Deliver an interrupt whose peripheral routing has been resolved by
@@ -70,8 +89,25 @@ public:
      * inspectable stops and are never silently converted to guest success. */
     void enter_exception(unsigned cause, u32 address = 0, bool set_address = false);
     void set_irq(unsigned index, bool active = true);
-    bool service_interrupts();
-    void advance_cycles(u32 cycles);
+    /* Both are asked for every instruction (and service_interrupts twice), and nearly always the
+     * answer is "nothing": that answer stays inline, the rest is a call. */
+    bool service_interrupts() {
+        if (!(sr_[XT_SR_INTERRUPT] & (sr_[XT_SR_INTENABLE] | (1u << 14)))) return false;
+        return service_pending_interrupts();
+    }
+    /* CCOUNT moves on; CCOMPARE0..2 (special registers 240-242) raise interrupts 6, 15 and 16 when
+     * it passes them (only CCOMPARE0 on a core without the windowed option). */
+    void advance_cycles(u32 cycles) {
+        const u32 previous = sr_[XT_SR_CCOUNT];
+        sr_[XT_SR_CCOUNT] = previous + cycles;
+        u32 distance = sr_[240] - previous;
+        if (distance && distance <= cycles) sr_[XT_SR_INTERRUPT] |= 1u << 6;
+        if (!windowed_) return;
+        distance = sr_[241] - previous;
+        if (distance && distance <= cycles) sr_[XT_SR_INTERRUPT] |= 1u << 15;
+        distance = sr_[242] - previous;
+        if (distance && distance <= cycles) sr_[XT_SR_INTERRUPT] |= 1u << 16;
+    }
     bool cycles_to_next_timer(u32 &cycles) const;
     bool waiting() const { return waiting_; }
 
@@ -84,12 +120,21 @@ private:
     u32 pc_, instruction_, fault_address_, processor_id_, config_id0_, config_id1_;
     u64 instructions_;
     unsigned pending_call_;
+    u32 insn_cycles_;
     XtensaResult data_read(u32 addr, unsigned size, u32 &value);
     XtensaResult data_write(u32 addr, unsigned size, u32 value);
     XtensaResult execute(u32 insn, unsigned length, u32 &next, bool &jump);
     void call(unsigned increment, u32 return_pc);
     XtensaResult retw(u32 &next);
-    bool check_window(unsigned highest);
+    bool service_pending_interrupts();
+    /* Before most instructions that write a register: with WOE set and EXCM clear (PS bits 18
+     * and 4), a register beyond the live frame takes a window overflow exception first. */
+    bool check_window(unsigned highest) {
+        if (highest < 4 || !windowed_ || (sr_[XT_SR_PS] & 0x40010u) != 0x40000u) return true;
+        const unsigned n = xtensa_window_overflow_frame(sr_[XT_SR_WINDOWSTART], sr_[XT_SR_WINDOWBASE], highest);
+        return !n || window_overflow(n);
+    }
+    bool window_overflow(unsigned n);
     bool access_permitted(u32 addr, bool instruction, bool store);
     XtensaResult float_operation(u32 instruction, u32 &next, bool &jump);
 };
