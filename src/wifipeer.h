@@ -4,6 +4,7 @@
 #define BK_WIFIPEER_H
 
 #include "common.h"
+#include <stdio.h>
 #include <vector>
 #include <utility>
 

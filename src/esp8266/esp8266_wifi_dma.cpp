@@ -3,6 +3,7 @@
 #include "esp/esp_state.h"
 #include "esp/esp_wifi_frame.h"
 #include "esp/esp_wifi_crypto.h"
+#include <stdio.h>
 namespace {
 const u32 TX_START=1u<<18,TX_COMPLETE=1u<<19,TX_EVENTS=TX_START|TX_COMPLETE;
 const u32 MASK=0x3ff20c18;
