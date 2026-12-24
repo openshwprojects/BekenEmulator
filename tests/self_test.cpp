@@ -221,6 +221,29 @@ static void add_derived_tags(report::Result &r)
             r.tags.push_back(report::Tag(derived[i], "data"));
 }
 
+/* An exit status only a crash produces. ChildProcess reports a child ended by a signal
+ * as -1; Windows ends a faulting process with an NTSTATUS error code (0xC0000005 access
+ * violation, 0xC0000409 fast-fail from abort(), ...). An ordinary non-zero exit is not
+ * one: the CLI cases exit 1 or 2 on purpose. */
+static bool is_crash_status(int status)
+{
+#ifdef _WIN32
+    return (unsigned)status >= 0xC0000000u;
+#else
+    return status < 0;
+#endif
+}
+
+static std::string crash_status_text(int status)
+{
+#ifdef _WIN32
+    return strf("exit status 0x%08X", (unsigned)status);
+#else
+    (void)status;
+    return "ended by a signal";
+#endif
+}
+
 /* _record_check: print + record one non-string assertion; returns ok */
 static bool record_check(CaseOut &o, std::vector<report::Check> &checks, const std::string &label, bool ok,
                          const std::string &detail)
@@ -757,9 +780,17 @@ static CaseOut run_test(const Runner &R, const TestCase &tc)
             break;
         }
     }
+    /* A child that ended by itself on a crash failed its case, whatever it printed first:
+     * the text markers alone would pass a run that printed them and then died. Stopping
+     * it here ourselves, as most cases end, is not that. */
+    bool crashed = false;
+    int crash_status = 0;
     if (proc.running()) {
         proc.kill();
         proc.wait(5000);
+    } else {
+        crash_status = proc.exit_code();
+        crashed = is_crash_status(crash_status);
     }
     /* th.join(): the reader keeps draining what the child already wrote */
     double drain_end = mono_time() + 3.0;
@@ -819,6 +850,11 @@ static CaseOut run_test(const Runner &R, const TestCase &tc)
         if (!record_check(o, checks, std::string("absent: '") + tc.unexpected[k] + "'", actual == 0,
                           actual == 0 ? std::string("never printed") : strf("printed %dx", actual)))
             all_passed = false;
+    }
+    /* recorded only when it fails, so a passing case's report is what it always was */
+    if (crashed) {
+        record_check(o, checks, "emulator process did not crash", false, crash_status_text(crash_status));
+        all_passed = false;
     }
     if (!pcap_path.empty()) {
         if (!check_pcap(o, checks, pcap_path, tc.pcap_expect, tc.n_pcap, false))

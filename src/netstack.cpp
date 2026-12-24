@@ -298,6 +298,7 @@ std::string describe_frame(const Bytes &frame) {
     if (etype != ETH_IP) return strf("ethertype 0x%04x, %d bytes", etype, (int)p.size());
     if (p.size() < 20) return "IPv4 (truncated)";
     int ihl = ((u8)p[0] & 0x0F) * 4;
+    if (ihl < 20 || ihl > (int)p.size()) return strf("IPv4 (bad header length %d in %d bytes)", ihl, (int)p.size());
     int proto = (u8)p[9];
     Bytes src = p.substr(12, 4), dst = p.substr(16, 4);
     Bytes body = p.substr(ihl);

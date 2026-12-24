@@ -39,7 +39,11 @@ bool read_raw_symbols(const Bytes &elf, std::vector<RawSymbol> &out, std::string
         const u32 stroff = le32(elf, strsh + 0x10), strsize = le32(elf, strsh + 0x14);
         if ((u64)stroff + strsize > elf.size())
             return fail(error, "ELF string table is outside the file");
-        for (u32 at = offset; at + 16 <= offset + size; at += entsize) {
+        /* The entry size is the file's to claim, up to 4 GB: the walk is counted in 64 bits,
+         * so that a step past the table ends it instead of wrapping round to the file's start. */
+        const u64 table_end = (u64)offset + size;
+        for (u64 entry = offset; entry + 16 <= table_end; entry += entsize) {
+            const size_t at = (size_t)entry;
             const u32 name = le32(elf, at);
             const u8 info = (u8)elf[at + 12];
             const unsigned type = info & 15, bind = info >> 4;

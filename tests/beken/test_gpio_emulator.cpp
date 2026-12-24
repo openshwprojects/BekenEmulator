@@ -13,6 +13,8 @@
 #include "beken/wifimac.h"
 #include "wifipeer.h"
 
+#include <exception>
+
 static int pt_checks;
 
 static const u32 GPIO_BASE = 0x00802800;
@@ -209,6 +211,95 @@ static bool test_legacy_extended_snapshot_migration()
     return true;
 }
 
+/* load_snapshot refusing `blob` for the reason its message should name. */
+static bool refused(BekenEmulator &emu, const std::string &path, const Bytes &blob, const char *because)
+{
+    write_file(path, blob);
+    std::string err;
+    return !emu.load_snapshot(path, &err) && contains(err, because);
+}
+
+/* A snapshot is a file, so it can be cut short or damaged. load_snapshot must then refuse
+ * it and leave the device as it was: not load what is left of it, and not follow a count
+ * or a length off the end of the file. */
+static bool test_damaged_snapshot_is_refused()
+{
+    /* the bounded reader every snapshot parser reads through */
+    {
+        const Bytes b = p32le(2) + p32le(7) + p32le(9);
+        size_t p = 0;
+        PT_CHECK(snap_count(b, p, 4) == 2 && snap_u32(b, p) == 7 && snap_u32(b, p) == 9 && p == b.size(),
+                 "bounded reads return what is there");
+        PT_CHECK(snap_u8(b, p) == 0 && p == SNAP_BAD, "a read past the end fails");
+        PT_CHECK(snap_u32(b, p) == 0 && snap_u64(b, p) == 0 && snap_bytes(b, p).empty() && !snap_skip(b, p, 0) &&
+                     p == SNAP_BAD,
+                 "and so does every read after it");
+        p = 0;
+        PT_CHECK(snap_count(b, p, 5) == 0 && p == SNAP_BAD, "a count the rest cannot hold is refused");
+        p = 4;
+        PT_CHECK(snap_bytes(b, p).empty() && p == SNAP_BAD, "a length past the end is refused");
+        p = 0;
+        PT_CHECK(snap_bytes(b, p) == Bytes("\x07\x00", 2) && p == 6, "a length that fits is read");
+    }
+
+    BekenEmulator *e = make_emulator(true);
+    e->state.insn_count = 1234;
+    std::string path = make_temp_file("pytests_damaged_", ".snap");
+    A::save_snapshot(*e, path);
+    Bytes good;
+    read_file(path, good);
+    const size_t prefix = snapshot_prefix_size(*e);
+    PT_CHECK(good.size() > prefix + 64, "snapshot has sections after its memory");
+
+    BekenEmulator *f = make_emulator(true);
+    f->state.insn_count = 77;
+    /* cut short inside the registers, the memory, the device state, the extension and
+     * the checksum */
+    const size_t cuts[] = {8 + 10, prefix - 1, prefix + 1, good.size() - 9, good.size() - 1};
+    for (size_t i = 0; i < sizeof(cuts) / sizeof(cuts[0]); i++)
+        PT_CHECK(refused(*f, path, good.substr(0, cuts[i]), "cut short or damaged"),
+                 strf("a snapshot cut to %u of %u bytes is refused", (unsigned)cuts[i], (unsigned)good.size()));
+    /* one changed bit of memory: only the checksum can tell */
+    Bytes flipped = good;
+    flipped[prefix - 100] ^= 0x40;
+    PT_CHECK(refused(*f, path, flipped, "checksum"), "a changed memory byte fails the checksum");
+
+    /* A snapshot written before the checksum existed ends without one. Damage to its
+     * layout is still caught: counts the file cannot hold, bytes no section accounts for. */
+    const Bytes old = good.substr(0, good.size() - 8);
+    Bytes many_regions = old;
+    wr32le(&many_regions[8 + sizeof(CpuContext) + 8], 0xFFFFFFFFu);
+    PT_CHECK(refused(*f, path, many_regions, "cut short or damaged"), "a region count beyond the file is refused");
+    Bytes many_items = old;
+    wr32le(&many_items[old.size() - 17], 0xFFFFFFFFu); /* the count of the [BLE_ADV] list, empty here */
+    PT_CHECK(refused(*f, path, many_items, "cut short or damaged"), "a list count beyond the file is refused");
+    PT_CHECK(refused(*f, path, old + Bytes(3, '\0'), "cut short or damaged"),
+             "bytes after the last section are refused");
+
+    PT_CHECK(f->state.insn_count == 77, "a refused snapshot leaves the device alone");
+    write_file(path, old);
+    std::string err;
+    PT_CHECK(f->load_snapshot(path, &err), "a snapshot without a checksum still loads: " + err);
+    PT_CHECK(f->state.insn_count == 1234, "and restores what it holds");
+    remove_file(path);
+
+    /* Python: open(path, "wb") raises, and that ends the run. A snapshot that could not
+     * be written must not pass for a saved one. */
+    const std::string nowhere = path_join(path_join(temp_dir(), "pytests_no_such_directory"), "x.snap");
+    bool raised = false;
+    std::string what;
+    try {
+        A::save_snapshot(*e, nowhere);
+    } catch (const std::exception &x) {
+        raised = true;
+        what = x.what();
+    }
+    PT_CHECK(raised && startswith(what, "[Errno "), "an unwritable snapshot path raises OSError: " + what);
+    delete f;
+    delete e;
+    return true;
+}
+
 static bool test_extended_peripheral_decode_uses_logical_pins()
 {
     std::map<int, u32> raw;
@@ -303,6 +394,7 @@ int gpio_emulator_tests()
         {"test_interrupt_register_hooks_and_icu_line", test_interrupt_register_hooks_and_icu_line},
         {"test_extended_bank_and_snapshot_payload", test_extended_bank_and_snapshot_payload},
         {"test_legacy_extended_snapshot_migration", test_legacy_extended_snapshot_migration},
+        {"test_damaged_snapshot_is_refused", test_damaged_snapshot_is_refused},
         {"test_extended_peripheral_decode_uses_logical_pins", test_extended_peripheral_decode_uses_logical_pins},
         {"test_close_network_detaches_peer_callback", test_close_network_detaches_peer_callback},
     };

@@ -590,6 +590,26 @@ static int netstack_selftests_body() {
         ncheck(describe_frame(zeros(8)) == "runt frame, 8 bytes"
                && contains(describe_frame(eth_frame(BCAST, dev_mac, ETH_IP, NSB("\x45"))), "truncated"),
                "a short or malformed frame is described as such, not hidden or raised over");
+        /* A header length is the sender's claim. One shorter than the fixed header, or one
+         * that reaches past the bytes that arrived, makes the packet malformed: it is
+         * described as that, and the stack drops it without an answer. */
+        Bytes long_ihl = ipv4_packet(ip, fs.ip, IP_ICMP, ping), short_ihl = long_ihl;
+        long_ihl[0] = (char)0x4F;    /* a 60-byte header in a 33-byte packet */
+        short_ihl[0] = (char)0x41;   /* a 4-byte header */
+        Bytes long_doff = tcp_segment(ip, fs.ip, 40127, 80, 1, 0, TCP_SYN, 8192), short_doff = long_doff;
+        long_doff[20 + 12] = (char)0xF0;    /* a 60-byte TCP header in a 20-byte segment */
+        short_doff[20 + 12] = (char)0x10;   /* a 4-byte TCP header */
+        ncheck(contains(describe_frame(eth_frame(fs.mac_, dev_mac, ETH_IP, long_ihl)), "bad header length")
+               && contains(describe_frame(eth_frame(fs.mac_, dev_mac, ETH_IP, short_ihl)), "bad header length")
+               && startswith(describe_frame(eth_frame(fs.mac_, dev_mac, ETH_IP, long_doff)), "TCP 192.168.1.100:40127 to "),
+               "a header length that does not fit its packet is described without raising");
+        size_t n_sent = outF.size(), n_conns = fs.conns_.size();
+        fs.input(eth_frame(fs.mac_, dev_mac, ETH_IP, long_ihl));
+        fs.input(eth_frame(fs.mac_, dev_mac, ETH_IP, short_ihl));
+        fs.input(eth_frame(fs.mac_, dev_mac, ETH_IP, long_doff));
+        fs.input(eth_frame(fs.mac_, dev_mac, ETH_IP, short_doff));
+        ncheck(outF.size() == n_sent && fs.conns_.size() == n_conns,
+               "the stack drops a packet whose IPv4 or TCP header length does not fit it");
     }
 
     nsection("== writing the captured frames as an Ethernet pcap ==");

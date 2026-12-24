@@ -1,4 +1,5 @@
 #include "esp/esp_machine.h"
+#include "emulator_backend.h"
 #include "esp/esp_ble_hci.h"
 #include "esp32s3/esp32s3_flash_crypt.h"
 #include "esp/esp_gpio.h"
@@ -663,6 +664,74 @@ bool test_usb_serial_host_keeps_unread_bytes()
     return true;
 }
 
+/* The console is UART0 until the USB Serial/JTAG port prints. Firmware reaches UART0 through
+   its FIFO register, by word or by byte; the ROM's putc is not the only way in. */
+bool test_uart0_fifo_reaches_console()
+{
+    EspMachine m(esp::CHIP_ESP32S3);
+    S3_CHECK(m.write(0x60000000u, 4, 'X') && m.write(0x60000000u, 1, 'Y'));
+    S3_CHECK(m.uart(0) == "XY" && m.uart_output(0) == "XY");
+    S3_CHECK(m.write(0x60010000u, 4, 'q') && m.uart(0) == "XY" && m.uart(1) == "q"); /* UART1 is not it */
+    S3_CHECK(m.write(0x60038000u, 4, 'u')); /* the USB port prints: the console is its stream now */
+    S3_CHECK(m.write(0x60000000u, 4, 'Z'));
+    S3_CHECK(m.uart(0) == "XYu" && m.uart_output(0) == "XYZ");
+    return true;
+}
+
+void capture_console(void *context, int port, u8 byte)
+{
+    if (port == 0) ((Bytes *)context)->push_back((char)byte);
+}
+
+/* The same through the backend, as the command line and the desktop UI drive the chip: what
+   the host types reaches the USB Serial/JTAG port once - also when the firmware enabled that
+   port's receive interrupt - and what the firmware writes to the UART0 FIFO is on the console. */
+bool test_backend_console_input_and_output()
+{
+    Bytes code(16, '\0');
+    wr32le(&code[0], 0x60038010u);  /* USB Serial/JTAG INT_ENA */
+    wr32le(&code[4], 0x60038004u);  /* EP1_CONF: bit 2, a received byte is waiting */
+    wr32le(&code[8], 0x60038000u);  /* EP1: that byte */
+    wr32le(&code[12], 0x60000000u); /* UART0 FIFO */
+    emit_l32r(code, 3, 0);
+    emit24(code, 0x04a022u); /* MOVI a2,4 */
+    emit24(code, 0x006322u); /* S32I a2,a3,0: enable the receive interrupt */
+    emit_l32r(code, 4, 4);
+    emit_l32r(code, 5, 8);
+    emit_l32r(code, 6, 12);
+    const u32 loop = (u32)code.size();
+    emit24(code, 0x002422u); /* L32I a2,a4,0 */
+    emit24(code, 0x042220u); /* EXTUI a2,a2,2,1 */
+    emit24(code, 0x000216u | (((loop - ((u32)code.size() + 4u)) & 0xfffu) << 12)); /* BEQZ a2,loop */
+    emit24(code, 0x002522u); /* L32I a2,a5,0: take the byte from the USB port */
+    emit24(code, 0x006622u); /* S32I a2,a6,0: print it on UART0 */
+    emit24(code, 0x000006u | (((loop - ((u32)code.size() + 4u)) & 0x3ffffu) << 6)); /* J loop */
+
+    const std::string path = make_temp_file("esp32s3_console_", ".bin");
+    S3_CHECK(write_file(path, make_s3_image(0x40374010u, 0x40374000u, code, true)));
+    BuildOptions options;
+    options.chip = "ESP32-S3";
+    options.only_uart = true;
+    std::string error;
+    EmulatorBackend *backend = build_backend(path, options, 0, &error);
+    remove_file(path);
+    S3_CHECK(backend != 0);
+    Bytes console;
+    backend->set_uart_sink(capture_console, &console);
+    const std::string old_limit = env_get("EMU_MAX_INSNS");
+    env_set("EMU_MAX_INSNS", "1024"); /* past the interrupt enable, into the polling loop */
+    backend->run();
+    const bool fed = backend->feed_uart(0, "abc");
+    env_set("EMU_MAX_INSNS", "2048");
+    backend->run();
+    env_set("EMU_MAX_INSNS", old_limit.empty() ? 0 : old_limit.c_str());
+    const BackendStatus status = backend->status();
+    delete backend;
+    S3_CHECK(fed && !status.faulted && status.instructions == 2048u);
+    S3_CHECK(console == "abc");
+    return true;
+}
+
 bool test_aes_sha_and_rsa_accelerators()
 {
     EspMachine m(esp::CHIP_ESP32S3);
@@ -1229,6 +1298,20 @@ static bool test_elf_function_labels()
     S3_CHECK(function_at(fns, 0x30fu) == "local" && function_at(fns, 0x310u).empty());
     S3_CHECK(function_at(fns, 0x0ffu).empty() && function_at(fns, 0x400u).empty());
     S3_CHECK(!read_elf_functions(Bytes("not an elf"), fns, &err) && !err.empty());
+
+    /* The entry size is the file's to claim. One that is wider than the table ends the walk
+     * after the first entry; it must not carry the 32-bit position round to the file's start,
+     * nor past its end. An entry size too small to hold a symbol is refused. */
+    static const u32 strides[] = {0xfffffff0u, 0xffffffffu, 0x80000000u, 17u, 4096u};
+    for (size_t i = 0; i < sizeof(strides) / sizeof(strides[0]); ++i) {
+        Bytes wide = elf;
+        put_le32(wide, sh + 40 + 0x24, strides[i]);
+        S3_CHECK(read_elf_functions(wide, fns, &err));
+        S3_CHECK(strides[i] == 17u ? fns.size() <= 3 : fns.empty()); /* entry 0 is the null symbol */
+    }
+    Bytes narrow = elf;
+    put_le32(narrow, sh + 40 + 0x24, 8);
+    S3_CHECK(!read_elf_functions(narrow, fns, &err) && err.find("symbol table") != std::string::npos);
     return true;
 }
 
@@ -1243,6 +1326,8 @@ int esp32s3_tests()
         !test_wifi_dma_wpa2_and_radio() ||
         !test_rsa_register_reset() ||
         !test_usb_serial_host_keeps_unread_bytes() ||
+        !test_uart0_fifo_reaches_console() ||
+        !test_backend_console_input_and_output() ||
         !test_aes_sha_and_rsa_accelerators() ||
         !test_s3_board_peripherals() ||
         !test_ble_hci_model() ||

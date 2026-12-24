@@ -8,6 +8,7 @@
 #include <stdint.h>
 #include <stddef.h>
 #include <stdarg.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string>
 #include <vector>
@@ -76,6 +77,22 @@ u32 g16be(const Bytes &b, size_t off);
 u32 g32be(const Bytes &b, size_t off);
 u64 g64be(const Bytes &b, size_t off);
 
+/* Bounded little-endian reads at a cursor, for parsing a file that can be cut short or
+ * damaged (a snapshot): its counts and lengths then say anything. A read that does not
+ * fit in `b` returns zero (or nothing) and leaves the cursor at SNAP_BAD, where every
+ * later read does the same, so a parser of many fields checks the cursor once, at its
+ * end, instead of after every field. */
+static const size_t SNAP_BAD = (size_t)-1;
+u32 snap_u8(const Bytes &b, size_t &p);
+u32 snap_u32(const Bytes &b, size_t &p);
+u64 snap_u64(const Bytes &b, size_t &p);
+Bytes snap_bytes(const Bytes &b, size_t &p);           /* a u32 length, then that many bytes */
+bool snap_skip(const Bytes &b, size_t &p, size_t n);   /* step over n bytes; false if they are not there */
+/* A u32 count of items that each take at least `item_size` bytes. A count the rest of `b`
+ * could not hold is a damaged one: it reads as 0 (and SNAP_BAD) instead of being looped
+ * over, so parsing costs no more time or memory than the file is long. */
+u32 snap_count(const Bytes &b, size_t &p, size_t item_size);
+
 static inline u8 bat(const Bytes &b, size_t i) { return (u8)b[i]; }
 Bytes bytes_n(size_t n, u8 fill = 0);
 Bytes bslice(const Bytes &b, long long start, long long end); /* Python b[start:end] */
@@ -135,6 +152,10 @@ std::string py_float_repr(double x);
 std::string py_g(double x);
 
 /* files and paths */
+/* fopen() for a UTF-8 path, which every path in this program is. Windows' own fopen()
+ * reads the name in the ANSI code page, where most of a UTF-8 name has no spelling: a
+ * file under a non-ASCII folder is then not found, or is written under a garbled name. */
+FILE *open_file(const std::string &path, const char *mode);
 bool read_file(const std::string &path, Bytes &out);
 bool write_file(const std::string &path, const Bytes &data);
 bool file_exists(const std::string &path);

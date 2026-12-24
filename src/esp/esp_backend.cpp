@@ -10,6 +10,7 @@
 #include "platform.h"
 #include <set>
 #include <algorithm>
+#include <exception>
 
 namespace {
 /* Two hex digits at text[at]; false if either is not a hex digit. */
@@ -25,6 +26,22 @@ bool hex_byte(const std::string &text, size_t at, long long &value) {
         else return false;
     }
     value = v;
+    return true;
+}
+
+/* EMU_MAX_INSNS: unset, empty or 0 is no limit (the sample runners pass 0 for that).
+ * Any other text has to be an instruction count: one that is not must fail the run
+ * instead of quietly turning a run its caller meant to bound into an endless one. */
+bool instruction_limit(u64 &limit, std::string &error) {
+    const std::string text = env_get("EMU_MAX_INSNS");
+    long long configured = 0;
+    limit = 0;
+    if (text.empty()) return true;
+    if (!parse_int(text, 0, configured) || configured < 0) {
+        error = "EMU_MAX_INSNS must be an instruction count (0 for no limit), not \"" + text + "\"";
+        return false;
+    }
+    limit = (u64)configured;
     return true;
 }
 
@@ -63,6 +80,9 @@ class EspBackend : public EmulatorBackend {
     std::vector<std::pair<int, int> > pending_gpio_;
     std::vector<AdcUpdate> pending_adc_;
     XtensaResult result_;
+    /* Why this run failed when the guest is not to blame: a bad EMU_MAX_INSNS, a state
+     * file that could not be written, an internal error. Reported like a guest fault. */
+    std::string run_error_;
     std::set<u32> trace_;
     size_t sent_[3];
     void (*sink_)(void *, int, u8);
@@ -132,18 +152,29 @@ class EspBackend : public EmulatorBackend {
         efuse_generation_ = machine_.efuse_generation();
         net_log("[EFUSE] " + machine_.efuse_summary());
     }
+    void fail_run(const std::string &message) {
+        if (run_error_.empty()) run_error_ = message;
+        else run_error_ += "; " + message;
+    }
+    /* write_file takes the path as UTF-8 on every host and reports a short write. */
     void save_state() {
-        if (!options_.efuse_path.empty()) {
-            const Bytes image = machine_.efuse_image();
-            FILE *f = fopen(options_.efuse_path.c_str(), "wb");
-            if (f) { fwrite(image.data(), 1, image.size(), f); fclose(f); }
-            else net_log("[EFUSE] cannot write " + options_.efuse_path);
-        }
-        if (!options_.flash_save_path.empty()) {
-            FILE *f = fopen(options_.flash_save_path.c_str(), "wb");
-            if (f) { fwrite(machine_.flash().data(), 1, machine_.flash().size(), f); fclose(f); }
-            else net_log("[FLASH] cannot write " + options_.flash_save_path);
-        }
+        if (!options_.efuse_path.empty() && !write_file(options_.efuse_path, machine_.efuse_image()))
+            fail_run("--efuse could not write " + options_.efuse_path);
+        if (!options_.flash_save_path.empty() && !write_file(options_.flash_save_path, machine_.flash()))
+            fail_run("--flash-save could not write " + options_.flash_save_path);
+    }
+    /* How many instructions the guest retires in a millisecond at its current clock. */
+    u64 instructions_per_ms() const {
+        const u64 rate = (u64)machine_.cpu_frequency_mhz() * 1000u / machine_.instruction_cycles();
+        return rate ? rate : 1;
+    }
+    /* Bytes from the host for a serial port arrive paced like a wire, at the port's own
+     * baud rate: pushed in at once, whatever exceeds the 128-byte receive FIFO is lost.
+     * ESP32-S3 console input also goes to the USB Serial/JTAG port, once - the firmware
+     * reads whichever of the two its console is on. */
+    void serial_input(unsigned port, const Bytes &data) {
+        machine_.receive_uart_line(port, data);
+        if (port == 0 && machine_.chip() == esp::CHIP_ESP32S3) machine_.receive_usb_serial(data);
     }
 
     const std::string &bridge_output(int port) const {
@@ -402,6 +433,10 @@ class EspBackend : public EmulatorBackend {
         if (out.faulted && out.diagnostic.empty())
             out.diagnostic = strf("%s execution stopped (result %d) at PC 0x%08x, instruction 0x%06x",
                 info_.chip.c_str(), (int)result_, out.pc, machine_.cpu(machine_.active_core()).last_instruction());
+        if (!run_error_.empty()) {
+            out.diagnostic = out.faulted ? out.diagnostic + "; " + run_error_ : run_error_;
+            out.faulted = true;
+        }
         for (unsigned pin = 0; pin < info_.gpio_pins; ++pin) {
             BackendStatus::Gpio state;
             if (machine_.gpio_state(pin, state.input, state.output, state.enabled, &state.pullup))
@@ -414,9 +449,7 @@ class EspBackend : public EmulatorBackend {
         ScopedLock lock(control_);
         for (unsigned port = 0; port < 3; ++port) {
             if (!pending_uart_[port].empty()) {
-                machine_.receive_uart(port, pending_uart_[port]);
-                if (port == 0 && machine_.chip() == esp::CHIP_ESP32S3)
-                    machine_.receive_usb_serial(pending_uart_[port]);
+                serial_input(port, pending_uart_[port]);
                 pending_uart_[port].clear();
             }
         }
@@ -440,7 +473,8 @@ class EspBackend : public EmulatorBackend {
             Bytes chunk = bytes.substr(sent_[port]);
             if (port == 0 && tuyamcu_) {
                 Bytes reply = tuyamcu_->react_stream(chunk);
-                if (!reply.empty()) machine_.receive_uart(0, reply);
+                /* The MCU is a UART peer: its answer comes back over the wire, at its pace. */
+                if (!reply.empty()) machine_.receive_uart_line(0, reply);
             }
             if (sink_) {
                 for (; sent_[port] < bytes.size(); ++sent_[port])
@@ -609,23 +643,28 @@ public:
     }
     const BackendInfo &info() const { return info_; }
     bool setup(std::string *) { return true; }
-    void run(bool wait_for_input) {
-        long long configured = 0;
-        u64 limit = 0;
-        if (parse_int(env_get("EMU_MAX_INSNS"), 0, configured) && configured > 0)
-            limit = (u64)configured;
+    /* The run loop: step the machine and serve the host side until the guest faults, a
+     * stop is requested or `limit` instructions (0: no limit) are spent. Returns whether
+     * the limit ran out on halted time rather than on executed instructions. */
+    bool execute(bool wait_for_input, u64 limit) {
+        /* Host time the guest spent halted in WAITI with no event scheduled, counted as the
+         * instructions it would have retired meanwhile. It is spent against EMU_MAX_INSNS
+         * and --uart1-rx-delay like executed instructions, so a guest that halts for good
+         * still ends a bounded run and still gets its queued input. The instruction count
+         * the run reports stays the executed one. */
+        u64 idle_instructions = 0;
+        bool limit_hit_idle = false;
         bool fed = options_.uart1_rx.empty();
         u64 delay = options_.uart1_rx_delay_set ? options_.uart1_rx_delay : CONSOLE_RX_HOLDOFF_INSNS;
-        if (!options_.only_uart)
-            out_write(strf("Starting %s (%s) at 0x%08x...\n", info_.chip.c_str(),
-                info_.architecture.c_str(), machine_.cpu().pc()));
         bool paused = false;
         unsigned control_iterations = 0;
-        wall_origin_ = mono_time();
-        guest_origin_us_ = machine_.elapsed_us();
         for (;;) {
             const u64 instructions = machine_.instructions();
-            if (limit && instructions >= limit) break;
+            const u64 spent = instructions + idle_instructions;
+            if (limit && spent >= limit) {
+                limit_hit_idle = instructions < limit;
+                break;
+            }
             const bool service_inputs = (instructions & 1023) == 0 || result_ == XTENSA_WAIT;
             if ((control_iterations++ & 1023) == 0 || service_inputs || paused) {
                 if (atomic_get(&stopping_)) break;
@@ -639,8 +678,8 @@ public:
                 sleep_ms(2);
                 continue;
             }
-            if (!fed && instructions >= delay) {
-                machine_.receive_uart(0, options_.uart1_rx);
+            if (!fed && spent >= delay) {
+                serial_input(0, options_.uart1_rx);
                 fed = true;
             }
             if (options_.pc_profile && instructions >= next_pc_sample_) {
@@ -667,10 +706,37 @@ public:
                     net_log("[WIFI] RX rejected: "+wifi_receive_error_);
                 }
             }
-            if (result_ == XTENSA_WAIT && wait_for_input) sleep_ms(1);
-            else if (result_ != XTENSA_OK) break;
+            if (result_ == XTENSA_WAIT && wait_for_input) {
+                const double halted = mono_time();
+                sleep_ms(1);
+                idle_instructions += (u64)((mono_time() - halted) * 1000.0 * (double)instructions_per_ms()) + 1;
+            } else if (result_ != XTENSA_OK) break;
         }
         tick_wifi(machine_.instructions());
+        return limit_hit_idle;
+    }
+    void run(bool wait_for_input) {
+        u64 limit = 0;
+        run_error_.clear();
+        if (!instruction_limit(limit, run_error_)) {
+            publish_status();
+            out_write("\n[!] " + run_error_ + "\n");
+            out_flush();
+            return;
+        }
+        if (!options_.only_uart)
+            out_write(strf("Starting %s (%s) at 0x%08x...\n", info_.chip.c_str(),
+                info_.architecture.c_str(), machine_.cpu().pc()));
+        wall_origin_ = mono_time();
+        guest_origin_us_ = machine_.elapsed_us();
+        bool limit_hit_idle = false;
+        try {
+            limit_hit_idle = execute(wait_for_input, limit);
+        } catch (const std::exception &e) {
+            /* Nothing in the loop is meant to throw. If something does, end the run with a
+             * diagnosis instead of taking the process - or the desktop UI - down with it. */
+            fail_run(std::string("internal error: ") + e.what());
+        }
         flush_uart();
         if (!bridges_.empty()) poll_bridges();
         report_efuse();
@@ -680,6 +746,8 @@ public:
         BackendStatus current = status();
         if (current.faulted)
             out_write("\n[!] " + current.diagnostic + "\n");
+        if (limit_hit_idle && !options_.only_uart)
+            out_write("[EMU] EMU_MAX_INSNS ran out while the guest was halted in WAITI with no event scheduled\n");
         if (env_has("EMU_REPORT"))
             out_write(strf("[EMU_INSNS] %llu\n", (unsigned long long)current.instructions));
         /* EMU_DUMP_MMIO=0x60004558,0x6000455c: these registers' values at the end of the run, one

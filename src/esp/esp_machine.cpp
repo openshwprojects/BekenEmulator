@@ -1014,7 +1014,9 @@ bool EspMachine::mmio_write(u32 address,u32 value)
     }
     unsigned index; u32 offset;
     if (uart_address(address,index,offset)) {
+        const size_t before=uarts_[index].output().size();
         const bool ok=uarts_[index].write(offset,esp32_apb_ticks(),apb_frequency(),value);
+        if(index==0)mirror_uart0_console(before);
         update_uart_interrupts();
         return ok;
     }
@@ -1348,13 +1350,22 @@ void EspMachine::receive_uart_line(unsigned index,const Bytes &data)
     update_uart_interrupts();
 }
 
+/* ESP32-S3 console (see uart()): what UART0 sent since its output was `before` bytes long
+   joins the console stream, until the USB Serial/JTAG port prints and takes it over. Both ways
+   out of UART0 come through here: the ROM's putc and the firmware's own FIFO writes. */
+void EspMachine::mirror_uart0_console(size_t before)
+{
+    if(chip_!=esp::CHIP_ESP32S3 || usb_console_)return;
+    const std::string &sent=uarts_[0].output();
+    if(sent.size()>before)console_.append(sent,before,std::string::npos);
+}
+
 void EspMachine::uart_transmit(unsigned index,u8 byte)
 {
     if(index>=((chip_==esp::CHIP_ESP32 || chip_==esp::CHIP_ESP32S3)?3u:2u))return;
     const size_t before=uarts_[index].output().size();
     uarts_[index].transmit(byte,esp32_apb_ticks(),apb_frequency());
-    if(index==0 && chip_==esp::CHIP_ESP32S3 && !usb_console_ && uarts_[index].output().size()!=before)
-        console_+=(char)byte;
+    if(index==0)mirror_uart0_console(before);
     update_uart_interrupts();
 }
 
@@ -2101,8 +2112,11 @@ bool EspMachine::rom_service(u32 address,XtensaResult &result)
     }
     case ROM_DIV_T: {
         s32 numer = (s32)a, denom = (s32)b;
-        s32 quot = denom ? (numer / denom) : 0;
-        s32 rem = denom ? (numer % denom) : 0;
+        // INT_MIN / -1 overflows: the host must not trap on it (x86 does) nor meet C++ UB.
+        // The chip's own QUOS and REMS give INT_MIN and 0 there, as ROM_SDIV/ROM_SMOD do.
+        const bool overflow = a == 0x80000000u && b == 0xffffffffu;
+        s32 quot = !denom ? 0 : overflow ? numer : numer / denom;
+        s32 rem = !denom || overflow ? 0 : numer % denom;
         active_cpu().set_reg(active_cpu().pending_call_increment() * 4 + 3, (u32)rem);
         ret = (u32)quot;
         break;
@@ -2391,9 +2405,20 @@ bool EspMachine::rom_service(u32 address,XtensaResult &result)
         for (unsigned i = 0; i < 4; ++i) read(a + i * 4, 4, ctx.buf[i], false);
         for (unsigned i = 0; i < 2; ++i) read(a + 16 + i * 4, 4, ctx.bits[i], false);
         for (unsigned i = 0; i < 64; ++i) { u32 v = 0; read(a + 24 + i, 1, v, false); ctx.in[i] = (u8)v; }
-        std::vector<u8> buf(c);
-        for (u32 i = 0; i < c; ++i) { u32 v = 0; read(b + i, 1, v, false); buf[i] = (u8)v; }
-        if (c > 0) md5_update(&ctx, &buf[0], c);
+        // The length is whatever the guest passed: hash it piece by piece, and stop at the
+        // first byte that is not there, instead of buffering all of it on the host first.
+        u8 piece[256];
+        for (u32 done = 0; ok && done < c;) {
+            const u32 n = c - done < sizeof(piece) ? c - done : (u32)sizeof(piece);
+            for (u32 i = 0; i < n; ++i) {
+                u32 v = 0;
+                if (!read(b + done + i, 1, v, false)) { ok = false; break; }
+                piece[i] = (u8)v;
+            }
+            if (ok) md5_update(&ctx, piece, n);
+            done += n;
+        }
+        if (!ok) break;
         for (unsigned i = 0; i < 4; ++i) write(a + i * 4, 4, ctx.buf[i]);
         for (unsigned i = 0; i < 2; ++i) write(a + 16 + i * 4, 4, ctx.bits[i]);
         for (unsigned i = 0; i < 64; ++i) write(a + 24 + i, 1, ctx.in[i]);

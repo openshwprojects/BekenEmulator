@@ -3,8 +3,12 @@
 #include "beken/emulator.h"
 #include "beken/blecore.h"
 #include "beken/wifimac.h"
+#include "wifi_frame.h"
 
+#include <errno.h>
+#include <stdio.h>
 #include <string.h>
+#include <stdexcept>
 
 static const u32 ICU_INT_STATUS = 0x0080204c;
 static const u32 ICU_INT_RAW_STATUS = 0x00802048;
@@ -433,18 +437,23 @@ static void sp_u64(Bytes &b, u64 v) { b += p64le(v); }
 static void sp_i(Bytes &b, int v) { b += p32le((u32)v); }
 static void sp_b(Bytes &b, bool v) { b += (char)(v ? 1 : 0); }
 static void sp_bytes(Bytes &b, const Bytes &s) { b += p32le((u32)s.size()); b += s; }
-static u32 sg_u32(const Bytes &b, size_t &p) { u32 v = g32le(b, p); p += 4; return v; }
-static u64 sg_u64(const Bytes &b, size_t &p) { u64 v = g64le(b, p); p += 8; return v; }
+/* The readers are the bounded ones of common.h: a snapshot file can be cut short or
+ * damaged, and then they return zeros and leave the cursor at SNAP_BAD for load_snapshot
+ * to see. sg_n is the count before a run of items of at least `item` bytes each. */
+static u32 sg_u32(const Bytes &b, size_t &p) { return snap_u32(b, p); }
+static u64 sg_u64(const Bytes &b, size_t &p) { return snap_u64(b, p); }
 static int sg_i(const Bytes &b, size_t &p) { return (int)sg_u32(b, p); }
-static bool sg_b(const Bytes &b, size_t &p) { bool v = b[p] != 0; p += 1; return v; }
-static Bytes sg_bytes(const Bytes &b, size_t &p) { u32 n = sg_u32(b, p); Bytes s = b.substr(p, n); p += n; return s; }
+static u8 sg_u8(const Bytes &b, size_t &p) { return (u8)snap_u8(b, p); }
+static bool sg_b(const Bytes &b, size_t &p) { return sg_u8(b, p) != 0; }
+static Bytes sg_bytes(const Bytes &b, size_t &p) { return snap_bytes(b, p); }
+static u32 sg_n(const Bytes &b, size_t &p, size_t item) { return snap_count(b, p, item); }
 
 template <class K, class V> static void sp_map(Bytes &b, const std::map<K, V> &m) {
     sp_u32(b, (u32)m.size());
     for (typename std::map<K, V>::const_iterator it = m.begin(); it != m.end(); ++it) { sp_i(b, (int)it->first); sp_u32(b, (u32)it->second); }
 }
 template <class K, class V> static void sg_map(const Bytes &b, size_t &p, std::map<K, V> &m) {
-    m.clear(); u32 n = sg_u32(b, p);
+    m.clear(); u32 n = sg_n(b, p, 8);
     for (u32 i = 0; i < n; i++) { int k = sg_i(b, p); u32 v = sg_u32(b, p); m[(K)k] = (V)v; }
 }
 
@@ -492,12 +501,12 @@ static void deserialize_state(SimState &s, const Bytes &b, size_t &p) {
     s.last_slow = sg_u64(b, p); s.last_fast = sg_u64(b, p); s.last_emit = sg_u64(b, p);
     sg_map(b, p, s.gpio_cfg); sg_map(b, p, s.pwm_regs); sg_map(b, p, s.gdma_conf); sg_map(b, p, s.gdma_remain);
     s.gpio_hw.pin_count = sg_i(b, p); s.gpio_hw.int_enable = sg_u64(b, p); s.gpio_hw.int_status = sg_u64(b, p);
-    { u32 n = sg_u32(b, p); s.gpio_hw.int_modes.assign(n, 0); for (u32 i = 0; i < n; i++) s.gpio_hw.int_modes[i] = sg_i(b, p); }
+    { u32 n = sg_n(b, p, 4); s.gpio_hw.int_modes.assign(n, 0); for (u32 i = 0; i < n; i++) s.gpio_hw.int_modes[i] = sg_i(b, p); }
     sg_map(b, p, s.gpio_hw.inputs);
     s.i2c_last_pin = sg_i(b, p); s.bl0942_polls = sg_i(b, p); s.uart1_tx_prev = sg_i(b, p);
     s.uart_at_line_start = sg_b(b, p); s.last_uart_insn = sg_u64(b, p); s.uart_line_tail = sg_bytes(b, p);
     s.idle_task_valid = sg_b(b, p); s.idle_task_lo = sg_u32(b, p); s.idle_task_hi = sg_u32(b, p);
-    { u32 n = sg_u32(b, p); s.xvr_armed.clear(); for (u32 i = 0; i < n; i++) s.xvr_armed.insert(sg_u32(b, p)); }
+    { u32 n = sg_n(b, p, 4); s.xvr_armed.clear(); for (u32 i = 0; i < n; i++) s.xvr_armed.insert(sg_u32(b, p)); }
     s.pwmn_seen = sg_b(b, p); s.pwmn_stat = sg_u32(b, p);
     s.wdt_first_period_valid = sg_b(b, p); s.wdt_first_period = sg_u32(b, p); s.wdt_period_ms = sg_u32(b, p);
     s.wdt_clock_enabled = sg_b(b, p); s.wdt_deadline_valid = sg_b(b, p); s.wdt_deadline = sg_u64(b, p);
@@ -520,6 +529,8 @@ static void deserialize_state(SimState &s, const Bytes &b, size_t &p) {
  * Appended after the Wi-Fi MAC section, so snapshots written before it (which
  * end there) still load, with these fields at their reset values. */
 static const char SNAP_EXT_TAG[] = "BKX2";
+/* After the extension: this tag and the CRC-32 of every byte before it. */
+static const char SNAP_SUM_TAG[] = "BKCK";
 /* guest-memory accessors for the radio models (emulator.cpp) */
 Bytes ble_mem_read(void *ctx, u32 addr, u32 size);
 void ble_mem_write(void *ctx, u32 addr, const Bytes &data);
@@ -532,7 +543,7 @@ static void sp_pbytes(Bytes &b, const std::map<std::pair<int, int>, Bytes> &m) {
     for (std::map<std::pair<int, int>, Bytes>::const_iterator it = m.begin(); it != m.end(); ++it) { sp_pair(b, it->first); sp_bytes(b, it->second); }
 }
 static void sg_pbytes(const Bytes &b, size_t &p, std::map<std::pair<int, int>, Bytes> &m) {
-    m.clear(); u32 n = sg_u32(b, p);
+    m.clear(); u32 n = sg_n(b, p, 12);
     for (u32 i = 0; i < n; i++) { std::pair<int, int> k = sg_pair(b, p); m[k] = sg_bytes(b, p); }
 }
 
@@ -588,14 +599,14 @@ static void serialize_state_ext(const SimState &s, Bytes &b) {
 
 static void deserialize_state_ext(SimState &s, const Bytes &b, size_t &p) {
     u32 n;
-    s.gpio_dirty.clear(); n = sg_u32(b, p); for (u32 i = 0; i < n; i++) s.gpio_dirty.insert(sg_i(b, p));
-    s.pwm_dirty.clear(); n = sg_u32(b, p); for (u32 i = 0; i < n; i++) s.pwm_dirty.insert(sg_u32(b, p));
-    s.i2c_dirty.clear(); n = sg_u32(b, p); for (u32 i = 0; i < n; i++) s.i2c_dirty.insert(sg_pair(b, p));
-    s.uart1_events.clear(); n = sg_u32(b, p);
-    for (u32 i = 0; i < n; i++) { SimState::U1Evt e; e.insn = sg_u64(b, p); e.dir = b[p++]; e.byte = (u8)b[p++]; s.uart1_events.push_back(e); }
-    s.i2c_pair_counts.clear(); n = sg_u32(b, p);
+    s.gpio_dirty.clear(); n = sg_n(b, p, 4); for (u32 i = 0; i < n; i++) s.gpio_dirty.insert(sg_i(b, p));
+    s.pwm_dirty.clear(); n = sg_n(b, p, 4); for (u32 i = 0; i < n; i++) s.pwm_dirty.insert(sg_u32(b, p));
+    s.i2c_dirty.clear(); n = sg_n(b, p, 8); for (u32 i = 0; i < n; i++) s.i2c_dirty.insert(sg_pair(b, p));
+    s.uart1_events.clear(); n = sg_n(b, p, 10);
+    for (u32 i = 0; i < n; i++) { SimState::U1Evt e; e.insn = sg_u64(b, p); e.dir = (char)sg_u8(b, p); e.byte = sg_u8(b, p); s.uart1_events.push_back(e); }
+    s.i2c_pair_counts.clear(); n = sg_n(b, p, 12);
     for (u32 i = 0; i < n; i++) { std::pair<int, int> k = sg_pair(b, p); s.i2c_pair_counts[k] = sg_i(b, p); }
-    s.i2c_buses.clear(); n = sg_u32(b, p);
+    s.i2c_buses.clear(); n = sg_n(b, p, 21);
     for (u32 i = 0; i < n; i++) {
         std::pair<int, int> k = sg_pair(b, p); SimState::I2cBus bus;
         bus.in_tx = sg_b(b, p); bus.cur_byte = sg_i(b, p); bus.bits = sg_i(b, p); bus.frame = sg_bytes(b, p);
@@ -606,22 +617,22 @@ static void deserialize_state_ext(SimState &s, const Bytes &b, size_t &p) {
     DeepSleepInfo d;
     d.valid = sg_b(b, p); d.sleep_reg = sg_u32(b, p); d.rtc_enabled = sg_b(b, p); d.rtc_ticks = sg_u32(b, p);
     d.rtc_seconds_valid = sg_b(b, p); d.rtc_seconds = sg_dbl(b, p); d.wake_gpio_mask = sg_u64(b, p); d.wake_gpio_type = sg_u64(b, p);
-    n = sg_u32(b, p); for (u32 i = 0; i < n; i++) d.wake_pins.push_back(sg_pair(b, p));
+    n = sg_n(b, p, 8); for (u32 i = 0; i < n; i++) d.wake_pins.push_back(sg_pair(b, p));
     d.insn_count = sg_u64(b, p);
     s.deep_sleep_info = d;
     s.deep_sleep_rtc_sec = sg_dbl(b, p);
     sg_map(b, p, s.deep_sleep_wake_pins);
     s.last_wake_reason = sg_bytes(b, p); s.last_wake_pin = sg_i(b, p);
     s.wake_pulse_pin = sg_i(b, p); s.wake_pulse_restore = sg_i(b, p); s.wake_pulse_reads_left = sg_i(b, p); s.wake_reg_sampled = sg_b(b, p);
-    s.hw_i2c.clear(); n = sg_u32(b, p);
+    s.hw_i2c.clear(); n = sg_n(b, p, 33);
     for (u32 i = 0; i < n; i++) {
         int k = sg_i(b, p); HwI2cBus h;
         h.cfg = sg_u32(b, p); h.sta = sg_u32(b, p); h.last_dat = sg_u32(b, p); h.read_dat = sg_u32(b, p);
         h.slave = sg_u32(b, p); h.reg = sg_u32(b, p); h.phase = sg_u32(b, p); h.v2 = sg_b(b, p);
         s.hw_i2c[k] = h;
     }
-    s.camera_sensor_regs.clear(); n = sg_u32(b, p);
-    for (u32 i = 0; i < n; i++) { std::pair<int, int> k = sg_pair(b, p); s.camera_sensor_regs[k] = (u8)b[p++]; }
+    s.camera_sensor_regs.clear(); n = sg_n(b, p, 9);
+    for (u32 i = 0; i < n; i++) { std::pair<int, int> k = sg_pair(b, p); s.camera_sensor_regs[k] = sg_u8(b, p); }
     s.camera_last_jpeg = sg_bytes(b, p); s.camera_frame_rgb = sg_bytes(b, p);
     for (int i = 0; i < 6; i++) { s.hw_timer_counter[i] = sg_u32(b, p); s.hw_timer_due[i] = sg_u64(b, p); }
     s.saradc_cfg2 = sg_u32(b, p); s.saradc_state_reg = sg_u32(b, p);
@@ -636,7 +647,8 @@ void BekenEmulator::save_snapshot(const std::string &path)
     /* Layout: magic, CPU context, insn_count, mapped regions, SimState, the
      * Wi-Fi MAC, then the BKX2 extension with everything else Python pickles
      * (chip identity, rest of the state, flash controller + backing flash,
-     * queued UART RX, TuyaMCU, BLE core, [BLE_ADV] dedupe, TRNG, network clock). */
+     * queued UART RX, TuyaMCU, BLE core, [BLE_ADV] dedupe, TRNG, network clock),
+     * then the checksum of it all. */
     Bytes blob;
     blob += "BKSNAP01";
     CpuContext ctx;
@@ -689,7 +701,27 @@ void BekenEmulator::save_snapshot(const std::string &path)
     sp_b(blob, have_trng_);
     sp_u32(blob, trng_state_);
     sp_u64(blob, network_insn_offset_);
-    write_file(path, blob);
+    /* Last, a checksum of all of the above: the only thing that tells load_snapshot of
+     * damage inside the memory image or a register, which no layout check can see.
+     * Snapshots written before it end at the line above and still load. */
+    const u32 sum = wifi_frame::crc32(blob);
+    blob += Bytes(SNAP_SUM_TAG, 4);
+    sp_u32(blob, sum);
+
+    /* Python: `with open(path, "wb") as f: f.write(blob)`. An OSError there leaves run()
+     * through its `except Exception` arm, so a snapshot that could not be written ends
+     * the run with that error instead of with a "[SNAPSHOT] saved" line. */
+    int e = 0;
+    FILE *f = pyc::py_open(path, "wb", &e);
+    if (f) {
+        errno = 0;
+        if (fwrite(blob.data(), 1, blob.size(), f) != blob.size())
+            e = errno ? errno : EIO;
+        if (fclose(f) != 0 && !e)
+            e = errno ? errno : EIO;
+    }
+    if (e)
+        throw std::runtime_error(pyc::py_oserror(e, path));
     net_log(strf("[SNAPSHOT] saved %s at %llu instructions (%llu bytes)", path.c_str(),
                  (unsigned long long)state.insn_count, (unsigned long long)blob.size()));
 }
@@ -721,6 +753,34 @@ void BekenEmulator::restore_legacy_gpio_state()
     state.gpio_hw = gpio_hw;
 }
 
+namespace {
+/* What the BKX2 extension holds besides the rest of SimState, parsed out of the file
+ * but not applied yet: load_snapshot touches the device only once all of it checked out. */
+struct SnapshotExt {
+    FlashState flash;
+    bool have_physical;
+    Bytes physical, raw, uart1_rx;
+    u8 uart_src;
+    tuyamcu::Slave *mcu;
+    BleCore *ble;
+    std::set<Bytes> adv_seen;
+    bool have_trng;
+    u32 trng;
+    u64 network_insn_offset;
+    SnapshotExt()
+        : have_physical(false), uart_src(0), mcu(0), ble(0), have_trng(false), trng(0), network_insn_offset(0) {}
+    ~SnapshotExt()
+    {
+        delete mcu;
+        delete ble;
+    }
+
+private:
+    SnapshotExt(const SnapshotExt &);
+    SnapshotExt &operator=(const SnapshotExt &);
+};
+} /* namespace */
+
 bool BekenEmulator::load_snapshot(const std::string &path, std::string *err)
 {
     Bytes blob;
@@ -729,25 +789,32 @@ bool BekenEmulator::load_snapshot(const std::string &path, std::string *err)
             *err = strf("%s is not a snapshot of this emulator", path.c_str());
         return false;
     }
-    /* Parse everything first, so a mismatched snapshot is refused (like
-     * Python's checks before it touches the device) without half-loading. */
+    /* Parse and check everything first, so a snapshot that is cut short, damaged or of
+     * another configuration is refused (like Python's checks before it touches the
+     * device) without half-loading. The readers are bounded: a field that is not there
+     * leaves p at SNAP_BAD, which the one check after the last section sees. */
     size_t p = 8;
     CpuContext ctx;
-    memcpy(&ctx, blob.data() + p, sizeof(ctx));
-    p += sizeof(ctx);
-    u64 insn_count = g64le(blob, p);
-    p += 8;
-    u32 n = g32le(blob, p);
-    p += 4;
+    memset(&ctx, 0, sizeof(ctx));
+    if (snap_skip(blob, p, sizeof(ctx)))
+        memcpy(&ctx, blob.data() + p - sizeof(ctx), sizeof(ctx));
+    u64 insn_count = sg_u64(blob, p);
+    u32 n = sg_n(blob, p, 8);
     std::vector<std::pair<u32, std::pair<size_t, u32> > > regions; /* begin, (offset, size) */
     for (u32 i = 0; i < n; i++) {
-        u32 begin = g32le(blob, p);
-        p += 4;
-        u32 sz = g32le(blob, p);
-        p += 4;
-        regions.push_back(std::make_pair(begin, std::make_pair(p, sz)));
-        p += sz;
+        u32 begin = sg_u32(blob, p);
+        u32 sz = sg_u32(blob, p);
+        size_t at = p;
+        /* save_snapshot writes whole pages of the 4 GB space; anything else is not a
+         * region of its making */
+        if (((begin | sz) & 0xFFF) || (u64)sz > 0x100000000ULL - begin || !snap_skip(blob, p, sz)) {
+            p = SNAP_BAD;
+            break;
+        }
+        regions.push_back(std::make_pair(begin, std::make_pair(at, sz)));
     }
+    /* The sections after the regions were added one at a time, each after the last, so a
+     * snapshot may end, exactly, before any of them: at SNAP_BAD none of them is read. */
     SimState st = state;
     bool have_state = p < blob.size();
     if (have_state)
@@ -756,24 +823,73 @@ bool BekenEmulator::load_snapshot(const std::string &path, std::string *err)
     bool snap_mac = false;
     size_t mac_pos = 0;
     if (have_mac_section) {
-        snap_mac = blob[p++] != 0;
+        snap_mac = sg_b(blob, p);
         mac_pos = p;
         if (snap_mac) {
             MacHw skip(1); /* only to step over the section */
             skip.deserialize(blob, p);
         }
     }
-    bool have_ext = p + 4 <= blob.size() && blob.compare(p, 4, SNAP_EXT_TAG) == 0;
+    bool have_ext = p < blob.size();
+    bool other_chip = false, bad_sum = false;
+    std::string variant;
+    SnapshotExt ext;
     if (have_ext) {
-        p += 4;
+        if (!snap_skip(blob, p, 4) || blob.compare(p - 4, 4, SNAP_EXT_TAG) != 0)
+            p = SNAP_BAD;
         u32 sc = sg_u32(blob, p), device = sg_u32(blob, p);
-        std::string variant = sg_bytes(blob, p);
-        if (sc != chip_id_value || device != device_id_value || variant != chip_variant) {
-            if (err)
-                *err = strf("snapshot was taken with a different -chip (%s, not %s)",
-                            variant.c_str(), chip_variant.c_str());
-            return false;
+        variant = sg_bytes(blob, p);
+        other_chip = sc != chip_id_value || device != device_id_value || variant != chip_variant;
+        deserialize_state_ext(st, blob, p);
+        ext.flash.addr = sg_u32(blob, p);
+        ext.flash.data = sg_bytes(blob, p);
+        ext.flash.read_idx = sg_i(blob, p);
+        n = sg_n(blob, p, 4);
+        for (u32 i = 0; i < n; i++)
+            ext.flash.write_buf.push_back(sg_u32(blob, p));
+        ext.flash.pw_buf = sg_bytes(blob, p);
+        ext.have_physical = sg_b(blob, p);
+        if (ext.have_physical)
+            ext.physical = sg_bytes(blob, p);
+        ext.raw = sg_bytes(blob, p);
+        ext.uart1_rx = sg_bytes(blob, p);
+        ext.uart_src = sg_u8(blob, p);
+        if (sg_b(blob, p))
+            ext.mcu = tuyamcu::Slave::deserialize(blob, p);
+        if (sg_b(blob, p))
+            ext.ble = BleCore::deserialize(blob, p);
+        n = sg_n(blob, p, 4);
+        for (u32 i = 0; i < n; i++)
+            ext.adv_seen.insert(sg_bytes(blob, p));
+        ext.have_trng = sg_b(blob, p);
+        ext.trng = sg_u32(blob, p);
+        ext.network_insn_offset = sg_u64(blob, p);
+        /* The checksum, in a snapshot new enough to have one: it covers all before it. */
+        if (p < blob.size()) {
+            const size_t summed = p;
+            const bool tagged = snap_skip(blob, p, 4) && blob.compare(summed, 4, SNAP_SUM_TAG) == 0;
+            const u32 sum = sg_u32(blob, p);
+            if (tagged && p == blob.size()) {
+                blob.resize(summed); /* what was summed; nothing below reads past it */
+                p = summed;
+                bad_sum = sum != wifi_frame::crc32(blob);
+            } else {
+                p = SNAP_BAD;
+            }
         }
+    }
+    if (p != blob.size() || bad_sum) {
+        /* past the end (a missing field), or bytes left that no section accounts for */
+        if (err)
+            *err = bad_sum ? strf("%s is damaged: it does not match its checksum", path.c_str())
+                           : strf("%s is cut short or damaged", path.c_str());
+        return false;
+    }
+    if (other_chip) {
+        if (err)
+            *err = strf("snapshot was taken with a different -chip (%s, not %s)",
+                        variant.c_str(), chip_variant.c_str());
+        return false;
     }
     if (have_mac_section && snap_mac != (wifimac_ != 0)) {
         if (err)
@@ -781,7 +897,9 @@ bool BekenEmulator::load_snapshot(const std::string &path, std::string *err)
                         snap_mac ? "with" : "without");
         return false;
     }
-    if (have_state && st.gpio_hw.pin_count != gpio_pin_count) {
+    /* the GPIO model indexes its mode table by pin */
+    if (have_state && (st.gpio_hw.pin_count != gpio_pin_count
+                       || st.gpio_hw.int_modes.size() != (size_t)gpio_pin_count)) {
         if (err)
             *err = "snapshot GPIO width does not match its chip identity";
         return false;
@@ -814,38 +932,31 @@ bool BekenEmulator::load_snapshot(const std::string &path, std::string *err)
         wifimac_->deserialize(blob, mp);
     }
     if (have_ext) {
-        deserialize_state_ext(state, blob, p);
         {
             ScopedLock lk(adc_lock_);
             for (std::map<int, int>::const_iterator it = adc_inputs.begin(); it != adc_inputs.end(); ++it)
                 state.adc_samples[it->first] = it->second;
         }
-        flash_state_ = FlashState();
-        flash_state_.addr = sg_u32(blob, p);
-        flash_state_.data = sg_bytes(blob, p);
-        flash_state_.read_idx = sg_i(blob, p);
-        n = sg_u32(blob, p);
-        for (u32 i = 0; i < n; i++)
-            flash_state_.write_buf.push_back(sg_u32(blob, p));
-        flash_state_.pw_buf = sg_bytes(blob, p);
-        if (sg_b(blob, p)) {
-            physical_flash_ = sg_bytes(blob, p);
+        flash_state_ = ext.flash;
+        if (ext.have_physical) {
+            physical_flash_.swap(ext.physical);
             have_physical_ = true;
         }
-        raw_flash_ = sg_bytes(blob, p);
+        raw_flash_.swap(ext.raw);
         {
             ScopedLock lk(rx_lock_);
-            uart1_rx_ = sg_bytes(blob, p);
+            uart1_rx_ = ext.uart1_rx;
         }
-        u8 src = (u8)blob[p++];
-        uart_src_ = src == 0 ? 0 : (src == 1 ? "u1" : "u2");
+        uart_src_ = ext.uart_src == 0 ? 0 : (ext.uart_src == 1 ? "u1" : "u2");
         /* Python: the snapshot's MCU replaces this run's, even with none. */
         delete tuyamcu_;
-        tuyamcu_ = sg_b(blob, p) ? tuyamcu::Slave::deserialize(blob, p) : 0;
+        tuyamcu_ = ext.mcu;
+        ext.mcu = 0;
         /* Python: a snapshot BLE core replaces this run's; without one, keep it. */
-        if (sg_b(blob, p)) {
+        if (ext.ble) {
             delete blecore_;
-            blecore_ = BleCore::deserialize(blob, p);
+            blecore_ = ext.ble;
+            ext.ble = 0;
             ble_layout_ = blecore_->layout;
             MemAccess ma;
             ma.ctx = this;
@@ -853,17 +964,12 @@ bool BekenEmulator::load_snapshot(const std::string &path, std::string *err)
             ma.write = ble_mem_write;
             blecore_->set_mem(ma);
         }
-        ble_adv_seen_.clear();
-        n = sg_u32(blob, p);
-        for (u32 i = 0; i < n; i++)
-            ble_adv_seen_.insert(sg_bytes(blob, p));
-        bool snap_trng = sg_b(blob, p);
-        u32 trng = sg_u32(blob, p);
-        if (snap_trng) {
-            trng_state_ = trng;
+        ble_adv_seen_.swap(ext.adv_seen);
+        if (ext.have_trng) {
+            trng_state_ = ext.trng;
             have_trng_ = true;
         }
-        network_insn_offset_ = sg_u64(blob, p);
+        network_insn_offset_ = ext.network_insn_offset;
     }
     cpu_.context_restore(ctx);
     u32 pc = cpu_.reg_read(REG_PC);

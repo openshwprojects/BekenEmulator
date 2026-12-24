@@ -78,8 +78,15 @@ private:
     friend class JsonParser;
 };
 
+/* How deep arrays and objects may nest in a document json_parse accepts. Every level of
+ * nesting is a level of recursion - in the parser, and again in whatever copies, prints
+ * or frees the value - so a document nested without end would run the host's stack out.
+ * json.loads gives up on such a document as well (RecursionError); no real one is near this. */
+static const int JSON_MAX_DEPTH = 128;
+
 /* Parse a complete JSON document. Returns false on any malformed input or
- * trailing non-whitespace, exactly like json.loads raising ValueError. */
+ * trailing non-whitespace, exactly like json.loads raising ValueError, and on
+ * one nested deeper than JSON_MAX_DEPTH. */
 bool json_parse(const std::string &text, JsonValue &out);
 
 #endif

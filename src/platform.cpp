@@ -887,7 +887,7 @@ bool ensure_bundled_firmwares(std::string &out_root)
     std::string exe = self_exe_path();
     if (exe.empty())
         return false;
-    FILE *f = fopen(exe.c_str(), "rb");
+    FILE *f = open_file(exe, "rb"); /* the path is UTF-8: the release may sit under any folder name */
     if (!f)
         return false;
     if (fseek(f, 0, SEEK_END) != 0) {

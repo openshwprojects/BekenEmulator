@@ -1075,6 +1075,26 @@ int tuya_config_selftests()
                !uses_tuya_legacy_identity_psk(true, 2, short36),
            "PSK 3.0, another TLS mode, or another key shape keeps legacy trial disabled");
 
+    printf("== JSON nesting ==\n");
+    {
+        /* Every level of nesting is a level of recursion in the reader, so a record nested
+         * without end - a flash dump may hold anything - has to be refused, not followed. */
+        const std::string open(JSON_MAX_DEPTH, '['), close(JSON_MAX_DEPTH, ']');
+        JsonValue deep;
+        TCHECK(json_parse(open + close, deep) && deep.is_arr() && deep.dumps() == open + close,
+               "a document nested as deep as the reader allows is read and written back");
+        std::string objects;
+        for (int i = 0; i < 100000; i++)
+            objects += "{\"a\":";
+        TCHECK(!json_parse("[" + open + close + "]", deep) && !json_parse(std::string(200000, '['), deep) &&
+                   !json_parse(objects, deep),
+               "one nested deeper is refused instead of running the host's stack out");
+        Collected nested = collect("{\"ssid\":" + std::string(1900, '[') + std::string(1900, ']') + "}");
+        Collected flat = collect(Bytes("{\"ssid\":[[\"Home Net\"]]}"));
+        TCHECK(!nested.has_network && flat.has_network,
+               "such a record in a flash dump is passed over like any other that does not parse");
+    }
+
     printf("\nAll %d Tuya config self-tests passed.\n", n);
     return n;
 }

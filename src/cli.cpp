@@ -1554,5 +1554,7 @@ int cli_main(int argc, char **argv)
     signal(SIGBREAK, SIG_DFL);
 #endif
     g_running = 0;
-    return !emu && backend->status().faulted ? 1 : 0;
+    /* A run that ended on a fault is a failed run for a script or CI step calling this,
+     * whichever chip family ran: its message alone would leave them an exit code of 0. */
+    return backend->status().faulted ? 1 : 0;
 }

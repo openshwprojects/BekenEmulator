@@ -105,6 +105,9 @@ public:
      * then reaches its next timed event after fewer emulated instructions. */
     bool set_instruction_cycles(unsigned cycles);
     unsigned instruction_cycles() const { return insn_cycles_; }
+    /* The CPU clock the firmware selected, in MHz. With instruction_cycles()
+     * it tells how many instructions fit in a given guest time. */
+    unsigned cpu_frequency_mhz() const { return cpu_mhz_; }
     /* External inputs (frames, UART bytes, GPIO) may move a peripheral's
      * next event earlier; this makes the next step re-evaluate all of them. */
     void wake_peripherals() { s3_gate_cycles_ = 0; }
@@ -262,6 +265,7 @@ private:
     bool load_segment(const esp::Segment &segment, std::string *error);
     bool uart_address(u32 address, unsigned &index, u32 &offset) const;
     void uart_transmit(unsigned index, u8 byte);
+    void mirror_uart0_console(size_t before);
     void update_uart_interrupts();
     void advance_uart_interrupts();
     bool cycles_to_uart_interrupt(u64 &cycles) const;

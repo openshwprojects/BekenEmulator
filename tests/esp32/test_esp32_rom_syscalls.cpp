@@ -1,4 +1,5 @@
 #include "esp/esp_machine.h"
+#include "crypto_prims.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <fstream>
@@ -84,6 +85,42 @@ int esp32_rom_syscall_tests()
         XtensaCpu &cpu=null_cmp.cpu();cpu.reset(0x40056424u);
         cpu.set_special(XT_SR_PS,0x60020u);cpu.set_reg(2,0x3ffd4000u);cpu.set_reg(3,4);cpu.set_reg(4,4);cpu.set_reg(5,0);
         CHECK(null_cmp.step()==XTENSA_MEMORY_FAULT);
+    }
+    /* ROM div() (0x40056348). INT_MIN / -1 does not fit a 32-bit quotient: the chip's own
+     * divide gives (INT_MIN, 0) there, where the host's would trap and take the emulator
+     * down with the guest. */
+    {
+        static const u32 divisions[][4]={ /* numerator, denominator, quotient, remainder */
+            {7,2,3,1},{0xfffffff9u,2,0xfffffffdu,0xffffffffu},{5,0,0,0},
+            {0x80000000u,0xffffffffu,0x80000000u,0},{0x80000000u,1,0x80000000u,0}};
+        for(unsigned n=0;n<sizeof(divisions)/sizeof(divisions[0]);++n) {
+            EspMachine machine(esp::CHIP_ESP32);
+            XtensaCpu &cpu=machine.cpu();cpu.reset(0x40056348u);
+            cpu.set_reg(0,0x40080000u);cpu.set_reg(2,divisions[n][0]);cpu.set_reg(3,divisions[n][1]);
+            CHECK(machine.step()==XTENSA_OK && cpu.pc()==0x40080000u);
+            CHECK(cpu.reg(2)==divisions[n][2] && cpu.reg(3)==divisions[n][3]);
+        }
+    }
+    /* ROM MD5Init/MD5Update/MD5Final (0x4005da7c, 0x4005da9c, 0x4005db1c). The length is the
+     * guest's: it is hashed piece by piece, so the digest is that of the whole, and a length
+     * that runs off readable memory fails the call at its first missing byte instead of
+     * being buffered on the host first. */
+    {
+        EspMachine machine(esp::CHIP_ESP32);
+        const u32 context=0x3ffd9000u,data=0x3ffd4000u,digest=0x3ffd9100u,back=0x40080000u;
+        Bytes text;
+        for(unsigned i=0;i<1000;++i) {text+=(char)(i*7u+3u);CHECK(machine.write(data+i,1,u8(text[i])));}
+        XtensaCpu &cpu=machine.cpu();
+        cpu.reset(0x4005da7cu);cpu.set_reg(0,back);cpu.set_reg(2,context);
+        CHECK(machine.step()==XTENSA_OK && cpu.pc()==back);
+        cpu.reset(0x4005da9cu);cpu.set_reg(0,back);cpu.set_reg(2,context);cpu.set_reg(3,data);cpu.set_reg(4,1000);
+        CHECK(machine.step()==XTENSA_OK && cpu.pc()==back);
+        cpu.reset(0x4005db1cu);cpu.set_reg(0,back);cpu.set_reg(2,digest);cpu.set_reg(3,context);
+        CHECK(machine.step()==XTENSA_OK && cpu.pc()==back);
+        const Bytes expected=md5(text);
+        for(unsigned i=0;i<16;++i) {u32 value=0;CHECK(machine.read(digest+i,1,value,false) && value==u8(expected[i]));}
+        cpu.reset(0x4005da9cu);cpu.set_reg(0,back);cpu.set_reg(2,context);cpu.set_reg(3,0x20000000u);cpu.set_reg(4,0xffffffffu);
+        CHECK(machine.step()==XTENSA_MEMORY_FAULT && !machine.diagnostic().empty());
     }
     printf("ESP32 ROM syscalls: %d checks passed%s\n",checks,native.empty()?"":" (including supplied-ROM parity)");
     return checks;
