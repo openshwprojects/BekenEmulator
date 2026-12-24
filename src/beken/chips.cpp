@@ -11,7 +11,8 @@ static const Chip CHIP_BK7231 = {
     0x00400000u, 1 * MIB,
     0, 0,
     "v1", "v1", "v1", "v1", "v2", "", "v1", "v1",
-    false, false, false
+    false, false, false, false,
+    1
 };
 
 static const Chip CHIP_BK7231U = {
@@ -22,7 +23,8 @@ static const Chip CHIP_BK7231U = {
     0x00400000u, 1 * MIB,
     0, 0,
     "v1", "v1", "v1", "v1", "v2", "", "v1", "v1",
-    false, false, false
+    false, false, false, false,
+    1
 };
 
 static const Chip CHIP_BK7231N = {
@@ -33,7 +35,8 @@ static const Chip CHIP_BK7231N = {
     0x00400000u, 1 * MIB,
     0, 0,
     "v1", "v1", "v1", "v1", "v2", "", "v1", "v1",
-    false, false, false
+    false, false, false, false,
+    1
 };
 
 static const Chip CHIP_BK7238 = {
@@ -44,7 +47,19 @@ static const Chip CHIP_BK7238 = {
     0x00400000u, 1 * MIB,
     0, 0,
     "v1", "v1", "v1", "v1", "v2", "", "v3", "v1",
-    false, false, false
+    /* Its 26 MHz group fires at each channel's programmed period: LibreTiny
+     * (ESPHome, for one) keeps its FreeRTOS tick on Timer 0, which never
+     * fired, so the first delay() never returned. Timer 3, where the stock
+     * SDK and OpenBeken keep theirs, keeps the fixed tick. */
+    false, false, false, true,
+    /* Its CPU at twice the model's clock (ARM 0.5 device units an
+     * instruction, Thumb 0.21): the model runs a chip's code about ten times
+     * slower than the chip, and Sonoff's S61 firmware, its bk_timer thread
+     * raised at its own 1 ms (Timer 5), then took 21.9 s over the TLS
+     * handshake its websocket's connect timer allows 20 s; at twice the
+     * clock it takes 8.7 s. The other chips keep the model's clock: at twice
+     * it, self-tests of theirs moved in behaviour. */
+    2
 };
 
 static const Chip CHIP_BK7252 = {
@@ -55,7 +70,8 @@ static const Chip CHIP_BK7252 = {
     0x00400000u, 1 * MIB,
     0x00900000u, 0x40000u,
     "", "v1", "v1", "v1", "v1", "v1", "v2", "v2",
-    false, true, true
+    false, true, true, false,
+    1
 };
 
 static const Chip CHIP_BK7252N = {
@@ -66,7 +82,8 @@ static const Chip CHIP_BK7252N = {
     0x00400000u, 1 * MIB,
     0, 0,
     "v1", "v2", "v2", "v2", "v1", "v1", "v3", "v1",
-    true, true, false
+    true, true, false, false,
+    1
 };
 
 static const Chip *const ALL_CHIPS[] = {
