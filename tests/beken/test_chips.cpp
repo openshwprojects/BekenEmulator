@@ -329,6 +329,32 @@ static bool test_usb_plug_wake()
     return true;
 }
 
+/* The BK7238's CPU runs at twice the model's clock: a chunk of 0.2 ms of
+ * device time runs twice the instructions, each counting half the units.
+ * The others keep the model's. The device's own times, kept in units, are
+ * as they were: ten ARM chunks are a slow tick on every chip. */
+static bool test_cpu_speed()
+{
+    for (int i = 0; i < 6; i++) {
+        const char *name = OLD_IDS[i].name;
+        bool twice = std::string(name) == "BK7238";
+        BekenEmulator *emu = make_emu(name);
+        emu->setup();
+        PT_CHECK(emu->chunk_insns(false) == (twice ? 2000u : 1000u), name);
+        PT_CHECK(emu->chunk_insns(true) == (twice ? 4762u : 2381u), name);
+        PT_CHECK(emu->insn_units(false) == (twice ? 0.5 : 1.0), name);
+        PT_CHECK(emu->insn_units(true) == (twice ? 0.21 : 0.42), name);
+        u64 last = emu->state.last_slow;
+        for (int c = 0; c < 10; c++) {
+            emu->state.insn_count += (u64)(emu->chunk_insns(false) * emu->insn_units(false));
+            A::pacing(*emu);
+        }
+        PT_CHECK(emu->state.last_slow == last + SLOW_TICK_INSNS, name);
+        delete emu;
+    }
+    return true;
+}
+
 static bool test_snapshot_rejects_old()
 {
     BekenEmulator *emu_a = make_emu("BK7252");
@@ -372,6 +398,7 @@ int chips_tests()
         {"test_audio_block", test_audio_block},
         {"test_i2c_v2", test_i2c_v2},
         {"test_usb_plug_wake", test_usb_plug_wake},
+        {"test_cpu_speed", test_cpu_speed},
         {"test_snapshot_rejects_old", test_snapshot_rejects_old},
     };
     int n = (int)(sizeof(tests) / sizeof(tests[0]));

@@ -34,8 +34,21 @@ static const u64 IDLE_MAX_SKIP = 50;
 static const u64 IDLE_STEP_INSNS = 8;
 static const u64 IDLE_STEP_TRIES = 64;
 static const u64 IDLE_SCAN_INSNS = 10000000;
+/* The device units an executed instruction counts at the model's clock
+ * (Chip::cpu_speed 1): 5 million a device second. */
 static const double CHUNK_SCALE_ARM = 1.0;
 static const double CHUNK_SCALE_THUMB = 0.42;
+
+double BekenEmulator::insn_units(bool thumb) const
+{
+    return (thumb ? CHUNK_SCALE_THUMB : CHUNK_SCALE_ARM) / chip->cpu_speed;
+}
+
+u64 BekenEmulator::chunk_insns(bool thumb) const
+{
+    u64 n = (u64)py_round(chunk_device_insns_ / insn_units(thumb));
+    return n < 1 ? 1 : n;
+}
 
 /* -------------------------------------------------------------- interrupts */
 void BekenEmulator::ensure_vector_page()
@@ -367,7 +380,7 @@ void BekenEmulator::pacing_inner()
     else
         state.pending_irqs &= ~(1u << 9);
 
-    if (chip->is_timer_v2())
+    if (chip->is_timer_v2() || chip->timer0_2_periods)
         tick_hw_timers(state);
     if ((state.timer0_2_ctl & (0x7u << 7)) || (state.timer3_5_ctl & (0x7u << 7)))
         state.pending_irqs |= (1u << 8);
@@ -492,7 +505,7 @@ bool BekenEmulator::idle_step_to_open(u32 &pc, u32 &thumb, u32 cpsr, u32 lo, u32
         if (!(((mode == 0x1F) || (mode == 0x13)) && lo <= sp && sp < hi))
             break;
     }
-    state.insn_count += (u64)(real_arm * CHUNK_SCALE_ARM + real_thumb * CHUNK_SCALE_THUMB);
+    state.insn_count += (u64)(real_arm * insn_units(false) + real_thumb * insn_units(true));
     state.last_pc = pc;
     return ready;
 }
@@ -536,16 +549,9 @@ bool BekenEmulator::skip_idle(u64 step)
 
 void BekenEmulator::run_chunked(u32 start)
 {
-    u64 device_step = chunk_device_insns_;
-    u64 chunk_for[2];
-    chunk_for[0] = (u64)py_round(device_step / CHUNK_SCALE_ARM);
-    if (chunk_for[0] < 1)
-        chunk_for[0] = 1;
-    chunk_for[1] = (u64)py_round(device_step / CHUNK_SCALE_THUMB);
-    if (chunk_for[1] < 1)
-        chunk_for[1] = 1;
+    u64 chunk_for[2] = {chunk_insns(false), chunk_insns(true)};
     u64 step_for[2][2];
-    double scales[2] = {CHUNK_SCALE_ARM, CHUNK_SCALE_THUMB};
+    double scales[2] = {insn_units(false), insn_units(true)};
     for (int entry = 0; entry < 2; entry++)
         for (int e2 = 0; e2 < 2; e2++) {
             step_for[entry][e2] = (u64)(chunk_for[entry] * scales[e2]);

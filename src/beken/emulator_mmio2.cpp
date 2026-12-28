@@ -745,7 +745,7 @@ void BekenEmulator::mmio_write_regs(u32 address, int size, u32 value)
         state.timer3_5_ctl &= ~w1c;
         timer_enable_changed(state, 1, old_enable, state.timer3_5_ctl);
     }
-    if (chip->is_timer_v2()) {
+    if (chip->is_timer_v2() || chip->timer0_2_periods) {
         if (0x00802A00 <= address && address < 0x00802A0C)
             state.hw_timer_counter[(address - 0x00802A00) / 4] = value;
         else if (0x00802A40 <= address && address < 0x00802A4C)
@@ -905,7 +905,15 @@ void BekenEmulator::mmio_write_regs(u32 address, int size, u32 value)
                 ScopedLock lk(adc_lock_);
                 custom_ch = adc_inputs.count(ch) != 0;
             }
-            if (ch < 7 || custom_ch) {
+            /* The BK7238's temperature sensor (channel 7, the SDK's
+             * ADC_TEMP_SENSER_CHANNEL) converts as an external channel does.
+             * Left unanswered, temp_single_get_current_temperature waited out
+             * its semaphore three times, 3 s, and OpenBeken, which calls it
+             * from its 1 s FreeRTOS software timer, kept the timer task in
+             * that callback: the 25 ms quick tick that reads its buttons never
+             * ran again. */
+            const bool temperature = ch == 7 && strcmp(chip->name, "BK7238") == 0;
+            if (ch < 7 || custom_ch || temperature) {
                 if (state.saradc_pending == 0)
                     state.saradc_pending = 32;
             }
@@ -1074,11 +1082,11 @@ u64 BekenEmulator::timer_period(const SimState &s, int idx) const
 
 void BekenEmulator::timer_enable_changed(SimState &s, int bank, u32 old_enable, u32 new_ctl)
 {
-    if (!chip->is_timer_v2())
-        return;
     u32 enable = new_ctl & 0x7;
     for (int n = 0; n < 3; n++) {
         int idx = 3 * bank + n;
+        if (!chip->timer_counts(idx))
+            continue;
         if (enable & (1u << n)) {
             if (!(old_enable & (1u << n)))
                 s.hw_timer_due[idx] = s.insn_count + timer_period(s, idx);
