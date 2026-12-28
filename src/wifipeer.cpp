@@ -129,6 +129,8 @@ private:
     netstack::NetStack *n_;
 };
 
+static const u64 M1_RESEND_US = 1000000;
+static const unsigned M1_SENDS = 4;
 struct WifiPeer::Impl {
     Bytes mac;
     WifiNet *net; bool own_net;
@@ -155,6 +157,10 @@ struct WifiPeer::Impl {
         Bytes wire;if(!key.encrypt(frame,wire)){log("[WIFI] transmit cipher key/packet number unavailable");return false;}
         ++encrypted_tx;send(wire);return true;
     }
+    /* Message 1 again, as an access point sends it until the station answers
+     * (hostapd: dot11RSNAConfigPairwiseUpdateCount 4, a second apart). */
+    struct Resend { u64 due_us; unsigned sent; Resend() : due_us(0), sent(0) {} };
+    std::map<Bytes, Resend> m1_resend;
     std::string role, active_role; bool have_active;
     std::string ssid; bool have_ssid;
     int channel;
@@ -364,6 +370,7 @@ void WifiPeer::Impl::start_handshake(const Bytes &sta) {
     group_key.install(a->gtk,1,0,ap_group_tkip);
     log("[WIFI] station " + mac2str(sta) + " associated to a protected network; starting the four-way handshake");
     eapol_to(sta, first);
+    Resend &r = m1_resend[sta]; r.sent = 1; r.due_us = now() + M1_RESEND_US;
 }
 bool WifiPeer::Impl::on_eapol(const Bytes &sta, const Bytes &payload) {
     if(active_role=="sta") {
@@ -493,6 +500,13 @@ void WifiPeer::Impl::ap_mgmt(int subtype, const Bytes &da, const Bytes &sa, cons
     }
 }
 void WifiPeer::Impl::ap_tick(u64 nowv) {
+    for (std::map<Bytes, Resend>::iterator r = m1_resend.begin(); r != m1_resend.end(); ++r) {
+        std::map<Bytes, wpa2::Authenticator *>::iterator a = auth.find(r->first);
+        if (a == auth.end() || a->second->state != "M1" || r->second.sent >= M1_SENDS || nowv < r->second.due_us) continue;
+        log("[WIFI] station " + mac2str(r->first) + " has not answered the four-way handshake's first message; sending it again");
+        eapol_to(r->first, a->second->start());
+        ++r->second.sent; r->second.due_us = nowv + M1_RESEND_US;
+    }
     /* Python ints: a clock behind the last beacon is a negative gap, not a huge one */
     if (!last_beacon_valid || (nowv >= last_beacon_us && nowv - last_beacon_us >= (u64)BEACON_INTERVAL_TU * TU_US)) { last_beacon_valid = true; last_beacon_us = nowv; ap_beacon(nowv); }
 }
@@ -1016,6 +1030,55 @@ int wifipeer_selftests() {
         client_peer.device_reset(true,clock);
         WPCHECK(!client_peer.connected() && !client_peer.d->supplicant && client_peer.d->sta_key.key.empty() && client_peer.d->group_key.key.empty(),
             "radio reset discards station keys, association and packet-number state");
+    }
+
+    printf("== WPA2 AP: message 1 sent again until the station answers ==\n");
+    {
+        u64 t = 0;
+        std::vector<Bytes> out;
+        FakeNet wnet;
+        WifiPeer ap(st_mac("02:00:00:00:00:06"), &wnet, st_inject, &out, 0, 0, "ap", "HomeNet", 1, "", st_now, &t,
+                    0, "secret123");
+        WifiPeer::Impl *A = ap.d;
+        const Bytes sta = st_mac("12:34:56:ab:cd:06");
+        struct Eapol {   /* the EAPOL messages sent so far, beacons aside */
+            static std::vector<wpa2::EapolKey> of(const std::vector<Bytes> &frames, const Bytes &snap) {
+                std::vector<wpa2::EapolKey> keys;
+                for (size_t i = 0; i < frames.size(); i++)
+                    if (st_ftype(frames[i]) == 2 && sl(frames[i], 24, 30) == snap)
+                        keys.push_back(wpa2::parse_eapol_key(sl(frames[i], 32, frames[i].size())));
+                return keys;
+            }
+        };
+        ap.on_device_tx(A->mgmt(MGMT_AUTH, A->mac, sta, A->mac, st_h3(0, 1, 0)));
+        ap.on_device_tx(A->mgmt(MGMT_ASSOC_REQ, A->mac, sta, A->mac, le16(0x0421) + le16(10) +
+                        ie(IE_SSID, Bytes("HomeNet")) + ie(IE_RATES, RATES) + ie(wpa2::IE_RSN, wpa2::RSN_IE_BODY())));
+        std::vector<wpa2::EapolKey> keys = Eapol::of(out, SNAP);
+        WPCHECK(keys.size() == 1 && keys[0].valid && keys[0].ack, "message 1 follows the association");
+        /* A station that was not ready drops it: the AP sends it again, a
+         * second later, the same nonce, its counter one higher. */
+        t = 999999; ap.tick();
+        WPCHECK(Eapol::of(out, SNAP).size() == 1, "not again before a second has passed");
+        t = 1000000; ap.tick();
+        keys = Eapol::of(out, SNAP);
+        WPCHECK(keys.size() == 2, "a second on, message 1 again");
+        WPCHECK(keys[1].nonce == keys[0].nonce && keys[1].replay == keys[0].replay + 1,
+                "with the same nonce and the next counter");
+        for (int s = 2; s <= 5; s++) { t = 1000000ull * s; ap.tick(); }
+        keys = Eapol::of(out, SNAP);
+        WPCHECK(keys.size() == 4, "four times in all, then no more");
+        /* The station answers the last one: message 3 follows. */
+        Bytes kck, kek, tk, snonce(32, '\x5a');
+        wpa2::ptk(wpa2::pmk(Bytes("secret123"), Bytes("HomeNet")), A->ap_bssid, sta, keys.back().nonce, snonce,
+                  kck, kek, tk);
+        Bytes m2 = wpa2::build_eapol_key(0x010a, keys.back().replay, snonce, Bytes(), &kck);
+        Bytes body = SNAP + Bytes("\x88\x8e", 2) + m2;
+        ap.on_device_tx(A->data_frame(A->mac, sta, A->mac, body, true));
+        keys = Eapol::of(out, SNAP);
+        WPCHECK(keys.size() == 5 && keys.back().install,
+                "message 2 answering the last message 1 is verified: message 3 comes back");
+        t = 9000000; ap.tick();
+        WPCHECK(Eapol::of(out, SNAP).size() == 5, "and message 1 is sent no more");
     }
 
     printf("\nAll %d Wi-Fi peer self-tests passed.\n", g_wp_checks);
