@@ -38,12 +38,17 @@ bool aes_gcm_decrypt(const Bytes &key, const Bytes &nonce, const Bytes &aad,
 /* Hashes: one-shot helpers returning the raw digest. */
 Bytes sha1(const Bytes &data);
 Bytes sha256(const Bytes &data);
+Bytes sha384(const Bytes &data);
+Bytes sha512(const Bytes &data);
 /* One SHA-1 compression block. State is five native words; block is
  * exactly 64 bytes in message order. No padding or length is added. */
 void sha1_compress(u32 state[5], const u8 block[64]);
 /* One SHA-256 compression block. State is eight native words; block is
  * exactly 64 bytes in message order. No padding or length is added. */
 void sha256_compress(u32 state[8], const u8 block[64]);
+/* One SHA-512 compression block. State is eight native 64-bit words; block
+ * is exactly 128 bytes in message order. No padding or length is added. */
+void sha512_compress(u64 state[8], const u8 block[128]);
 Bytes md5(const Bytes &data);
 
 struct Md5Context {

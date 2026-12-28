@@ -6,6 +6,7 @@
 
 #include "common.h"
 #include "platform.h"
+#include <stdio.h>
 #include <map>
 #include <deque>
 

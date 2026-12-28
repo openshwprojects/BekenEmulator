@@ -9,7 +9,7 @@ class EspWifiRxMonitor {
     u64 baseline_,last_instructions_,last_us_,continued_instructions_,continued_us_;
     unsigned resets_;
     u32 descriptor_,capacity_;
-    bool esp32_;
+    esp::Chip chip_;
     bool received_,recycled_;
     std::string error_;
 public:
@@ -22,7 +22,7 @@ public:
     };
     explicit EspWifiRxMonitor(esp::Chip chip=esp::CHIP_ESP8266):state_(IDLE),baseline_(0),last_instructions_(0),last_us_(0),
         continued_instructions_(0),continued_us_(0),resets_(0),descriptor_(0),capacity_(0),
-        esp32_(chip==esp::CHIP_ESP32),received_(false),recycled_(false) {}
+        chip_(chip),received_(false),recycled_(false) {}
     void reject(const std::string &error) {state_=FAILED;error_=error;}
     void arm(const Observation &sample) {
         if(state_!=IDLE){reject("Wi-Fi RX acceptance was armed more than once");return;}
@@ -39,12 +39,16 @@ public:
         if(sample.received<baseline_ || sample.received>baseline_+1) {
             reject("Wi-Fi RX count differs from the single injected frame");return;
         }
+        const bool idf_dma=(chip_==esp::CHIP_ESP32 || chip_==esp::CHIP_ESP32S3);
+        const u32 min_desc=chip_==esp::CHIP_ESP32S3?0x3fc88000u:(chip_==esp::CHIP_ESP32?0x3ffae000u:0x3ffe0000u);
+        const u32 max_desc=chip_==esp::CHIP_ESP32S3?0x3fcffff4u:0x3ffffff4u;
+        const u32 rx_event=chip_==esp::CHIP_ESP32S3?0x4000u:(chip_==esp::CHIP_ESP32?4u:(1u<<8));
         if(state_==WAIT_DMA) {
             if(sample.received==baseline_)return;
             capacity_=sample.flags&4095;
-            if(sample.eof<(esp32_?0x3ffae000u:0x3ffe0000u) || sample.eof>0x3ffffff4 || (sample.eof&3) ||
+            if(sample.eof<min_desc || sample.eof>max_desc || (sample.eof&3) ||
                !(sample.flags&0x40000000u) || !capacity_ ||
-               (esp32_ && (sample.flags&0x80000000u)) ||
+               (idf_dma && (sample.flags&0x80000000u)) ||
                !((sample.flags>>12)&4095) || ((sample.flags>>12)&4095)>capacity_) {
                 reject("new Wi-Fi RX completion did not publish a valid EOF descriptor");return;
             }
@@ -58,8 +62,8 @@ public:
                 reject("Wi-Fi RX completion descriptor was replaced before recycling");return;
             }
             if((sample.flags&0x40000000u) || ((sample.flags>>12)&4095)!=capacity_ ||
-               (esp32_ && !(sample.flags&0x80000000u)) ||
-               (sample.raw_events&(esp32_?4u:1u<<8)))return;
+               (idf_dma && !(sample.flags&0x80000000u)) ||
+               (sample.raw_events&rx_event))return;
             recycled_=true;state_=CONTINUING;
             continued_instructions_=sample.instructions;continued_us_=sample.microseconds;
         }
@@ -230,12 +234,13 @@ public:
         if(require_reply_ && !probe_replied() && sample.microseconds-injected_us_>=1000000) {
             monitor_.reject("no matching AP probe response within one simulated second");return;
         }
-        const bool esp32=machine_.chip()==esp::CHIP_ESP32;
-        const u32 eof_register=esp32?0x3ff73090u:0x3ff20014u;
+        const esp::Chip chip=machine_.chip();
+        const u32 eof_register=chip==esp::CHIP_ESP32S3?0x60033090u:(chip==esp::CHIP_ESP32?0x3ff73090u:0x3ff20014u);
+        const u32 evt_register=chip==esp::CHIP_ESP32S3?0x60033c3cu:(chip==esp::CHIP_ESP32?0x3ff73c48u:0x3ff20c1cu);
         if(monitor_.needs_descriptor() && monitor_.received()) {
             if(!machine_.read(eof_register,4,sample.eof,false) ||
                !machine_.read(sample.eof,4,sample.flags,false) ||
-               !machine_.read(esp32?0x3ff73c48u:0x3ff20c1cu,4,sample.raw_events,false)) {
+               !machine_.read(evt_register,4,sample.raw_events,false)) {
                 monitor_.reject("cannot observe completed RX descriptor");return;
             }
         } else if(monitor_.needs_descriptor() && sample.received>0) {

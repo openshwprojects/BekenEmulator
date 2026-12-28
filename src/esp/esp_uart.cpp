@@ -30,7 +30,7 @@ void EspUart::reset(bool esp32,bool keep_output,bool s3) {
             registers_[0x78/4]=0x15122500;registers_[0x7c/4]=0x500;
         }
     }
-    raw_=TX_EMPTY;rx_.clear();if(!keep_output)output_.clear();
+    raw_=TX_EMPTY;rx_.clear();line_.clear();line_at_=0;if(!keep_output)output_.clear();
 }
 
 bool EspUart::valid_offset(u32 offset) const {
@@ -58,7 +58,47 @@ u64 EspUart::timeout_ticks(unsigned apb_mhz) const {
     return (div16*threshold*apb_mhz+127)/128;
 }
 
+u64 EspUart::char_ticks(unsigned apb_mhz) const {
+    const u32 divider=registers_[0x14/4];
+    u64 div16=s3_?u64(divider&0xfffu)*16+((divider>>20)&15):u64(divider&0xfffff)*16+(esp32_?(divider>>20)&15:0);
+    if(!div16) div16=16;
+    const u32 conf=registers_[0x20/4];
+    const unsigned stop=(conf>>4)&3;
+    // start + data + parity + stop bits, counted in half bits
+    const unsigned half_bits=2+2*(5+((conf>>2)&3)+((conf>>1)&1))+(stop==2?3:stop==3?4:2);
+    u64 sclk_ticks=(div16*half_bits+31)/32;
+    if(!s3_ || !apb_mhz) return sclk_ticks?sclk_ticks:1;
+    // ESP32-S3 UART_CLK_CONF: SCLK_SEL 1=APB, 2=RC_FAST (17.5 MHz), 3=XTAL (40 MHz)
+    const u32 clk=registers_[0x78/4];
+    const unsigned sel=(clk>>20)&3;
+    sclk_ticks*=(clk&0xffu)+1;
+    const u64 ticks=sel==1?sclk_ticks:(sel==2?sclk_ticks*apb_mhz*2/35:sclk_ticks*apb_mhz/40);
+    return ticks?ticks:1;
+}
+
+void EspUart::deliver_line(u64 ticks,unsigned apb_mhz) {
+    bool delivered=false;
+    while(!line_.empty() && ticks>=line_at_) {
+        if(!(registers_[0x20/4]&(1u<<17))) {
+            if(rx_.size()<128) rx_.push_back(line_.front());
+            else raw_|=RX_OVERFLOW;
+        }
+        line_.pop_front();
+        received_at_=line_at_;timeout_armed_=true;delivered=true;
+        line_at_+=char_ticks(apb_mhz);
+    }
+    if(delivered) update_fifo_flags();
+}
+
+void EspUart::receive_line(const Bytes &bytes,u64 ticks,unsigned apb_mhz) {
+    deliver_line(ticks,apb_mhz);
+    if(bytes.empty()) return;
+    if(line_.empty()) line_at_=ticks+char_ticks(apb_mhz);
+    for(size_t i=0;i<bytes.size();++i) line_.push_back((u8)bytes[i]);
+}
+
 void EspUart::advance(u64 ticks,unsigned apb_mhz) {
+    if(!line_.empty()) deliver_line(ticks,apb_mhz);
     if(!timeout_armed_ || rx_.empty()) return;
     const u64 duration=timeout_ticks(apb_mhz);
     if(duration && ticks>=received_at_ && ticks-received_at_>=duration) {
@@ -69,11 +109,16 @@ void EspUart::advance(u64 ticks,unsigned apb_mhz) {
 bool EspUart::interrupt() const { return (raw_&registers_[0xc/4])!=0; }
 
 bool EspUart::next_event_ticks(u64 ticks,unsigned apb_mhz,u64 &delta) const {
-    if(!timeout_armed_ || rx_.empty() || !(registers_[0xc/4]&RX_TIMEOUT) || (raw_&RX_TIMEOUT)) return false;
+    bool found=false;
+    if(!line_.empty()) {
+        delta=line_at_>ticks?line_at_-ticks:1;found=true;
+    }
+    if(!timeout_armed_ || rx_.empty() || !(registers_[0xc/4]&RX_TIMEOUT) || (raw_&RX_TIMEOUT)) return found;
     const u64 duration=timeout_ticks(apb_mhz);
-    if(!duration) return false;
+    if(!duration) return found;
     const u64 elapsed=ticks>=received_at_?ticks-received_at_:0;
-    delta=elapsed<duration?duration-elapsed:1;
+    const u64 timeout=elapsed<duration?duration-elapsed:1;
+    if(!found || timeout<delta) delta=timeout;
     return true;
 }
 

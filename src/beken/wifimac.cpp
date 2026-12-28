@@ -715,10 +715,15 @@ static void mp_u32(Bytes &b, u32 v) { b += p32le(v); }
 static void mp_u64(Bytes &b, u64 v) { b += p64le(v); }
 static void mp_i(Bytes &b, int v) { b += p32le((u32)v); }
 static void mp_by(Bytes &b, const Bytes &s) { b += p32le((u32)s.size()); b += s; }
-static u32 mg_u32(const Bytes &b, size_t &p) { u32 v = g32le(b, p); p += 4; return v; }
-static u64 mg_u64(const Bytes &b, size_t &p) { u64 v = g64le(b, p); p += 8; return v; }
+/* The bounded readers of common.h: on a snapshot cut short or damaged they return zeros
+ * and leave `p` at SNAP_BAD for the caller to see. mg_n is the count before a run of
+ * items of at least `item` bytes each. */
+static u32 mg_u32(const Bytes &b, size_t &p) { return snap_u32(b, p); }
+static u64 mg_u64(const Bytes &b, size_t &p) { return snap_u64(b, p); }
 static int mg_i(const Bytes &b, size_t &p) { return (int)mg_u32(b, p); }
-static Bytes mg_by(const Bytes &b, size_t &p) { u32 n = mg_u32(b, p); Bytes s = b.substr(p, n); p += n; return s; }
+static bool mg_b(const Bytes &b, size_t &p) { return snap_u8(b, p) != 0; }
+static Bytes mg_by(const Bytes &b, size_t &p) { return snap_bytes(b, p); }
+static u32 mg_n(const Bytes &b, size_t &p, size_t item) { return snap_count(b, p, item); }
 
 void MacHw::serialize(Bytes &b) const
 {
@@ -750,24 +755,24 @@ void MacHw::serialize(Bytes &b) const
 void MacHw::deserialize(const Bytes &b, size_t &p)
 {
     regs_.clear();
-    { u32 n = mg_u32(b, p); for (u32 i = 0; i < n; i++) { u32 k = mg_u32(b, p); u32 v = mg_u32(b, p); regs_[k] = v; } }
+    { u32 n = mg_n(b, p, 8); for (u32 i = 0; i < n; i++) { u32 k = mg_u32(b, p); u32 v = mg_u32(b, p); regs_[k] = v; } }
     state_ = mg_i(b, p); next_state_ = mg_i(b, p);
     gen_raw_ = mg_u32(b, p); txrx_raw_ = mg_u32(b, p); timers_pending_ = mg_u32(b, p);
-    for (int i = 0; i < 10; i++) { timer_armed_[i] = b[p++] != 0; timer_value_[i] = mg_u32(b, p); }
+    for (int i = 0; i < 10; i++) { timer_armed_[i] = mg_b(b, p); timer_value_[i] = mg_u32(b, p); }
     mono_offset_ = mg_u64(b, p); tsf_offset_ = mg_u64(b, p);
     keys_.clear();
-    { u32 n = mg_u32(b, p); for (u32 i = 0; i < n; i++) { int k = mg_i(b, p); KeyEnt e; e.addr = mg_by(b, p); e.key = mg_by(b, p); e.ctype = mg_i(b, p); e.vlan = mg_i(b, p); e.spp = mg_i(b, p); e.usedef = mg_i(b, p); e.clen = mg_i(b, p); keys_[k] = e; } }
+    { u32 n = mg_n(b, p, 32); for (u32 i = 0; i < n; i++) { int k = mg_i(b, p); KeyEnt e; e.addr = mg_by(b, p); e.key = mg_by(b, p); e.ctype = mg_i(b, p); e.vlan = mg_i(b, p); e.spp = mg_i(b, p); e.usedef = mg_i(b, p); e.clen = mg_i(b, p); keys_[k] = e; } }
     tx_cur_.clear();
-    { u32 n = mg_u32(b, p); for (u32 i = 0; i < n; i++) { int k = mg_i(b, p); tx_cur_[k] = mg_u32(b, p); } }
+    { u32 n = mg_n(b, p, 8); for (u32 i = 0; i < n; i++) { int k = mg_i(b, p); tx_cur_[k] = mg_u32(b, p); } }
     tx_last_.clear();
-    { u32 n = mg_u32(b, p); for (u32 i = 0; i < n; i++) { int k = mg_i(b, p); tx_last_[k] = mg_u32(b, p); } }
+    { u32 n = mg_n(b, p, 8); for (u32 i = 0; i < n; i++) { int k = mg_i(b, p); tx_last_[k] = mg_u32(b, p); } }
     tx_inflight_.clear();
-    { u32 n = mg_u32(b, p); for (u32 i = 0; i < n; i++) { Inflight it; it.done_at_us = mg_u64(b, p); it.queue = mg_i(b, p); it.thd_addr = mg_u32(b, p); it.want_irq = b[p++] != 0; tx_inflight_.push_back(it); } }
+    { u32 n = mg_n(b, p, 17); for (u32 i = 0; i < n; i++) { Inflight it; it.done_at_us = mg_u64(b, p); it.queue = mg_i(b, p); it.thd_addr = mg_u32(b, p); it.want_irq = mg_b(b, p); tx_inflight_.push_back(it); } }
     rx_cur_rhd_ = mg_u32(b, p); rx_cur_rbd_ = mg_u32(b, p); rx_last_rhd_ = mg_u32(b, p); rx_last_rbd_ = mg_u32(b, p);
     rx_queue_.clear();
-    { u32 n = mg_u32(b, p); for (u32 i = 0; i < n; i++) { RxItem it; it.frame = mg_by(b, p); it.rssi = mg_i(b, p); it.rate = mg_u32(b, p); it.decr = mg_i(b, p); it.keyidx = mg_i(b, p); rx_queue_.push_back(it); } }
-    rx_dropped_ = mg_i(b, p); monitor_ = b[p++] != 0;
-    last_tbtt_idx_valid_ = b[p++] != 0; last_tbtt_idx_ = mg_u64(b, p);
+    { u32 n = mg_n(b, p, 20); for (u32 i = 0; i < n; i++) { RxItem it; it.frame = mg_by(b, p); it.rssi = mg_i(b, p); it.rate = mg_u32(b, p); it.decr = mg_i(b, p); it.keyidx = mg_i(b, p); rx_queue_.push_back(it); } }
+    rx_dropped_ = mg_i(b, p); monitor_ = mg_b(b, p);
+    last_tbtt_idx_valid_ = mg_b(b, p); last_tbtt_idx_ = mg_u64(b, p);
 }
 
 /* ---------------------------------------------------------------------------

@@ -270,7 +270,7 @@ bool EspMachine::cycles_to_esp32_rtc(u64 &cycles) const
 {
     if(chip_!=esp::CHIP_ESP32)return false;
     bool found=false;
-    const u64 fraction=(cpu_instructions()-clock_origin_instructions_+clock_skipped_cycles_)%cpu_mhz_;
+    const u64 fraction=(elapsed_cycles())%cpu_mhz_;
     if(stored(registers_,0x3ff4808c,0x4c80)&0x80000000u) {
         u64 deadline=deadline_at(registers_,RTC_WDT_DEADLINE);
         u64 remaining=deadline>elapsed_us()?deadline-elapsed_us():0;
@@ -369,6 +369,7 @@ bool EspMachine::update_bluetooth()
 
 bool EspMachine::set_i2c_bus(unsigned controller,Esp32I2c::Bus *bus)
 {
+    if(chip_==esp::CHIP_ESP32S3 && controller<2) return s3_i2c_[controller].attach(bus);
     return chip_==esp::CHIP_ESP32 && controller<2 && i2c_[controller].attach(bus);
 }
 

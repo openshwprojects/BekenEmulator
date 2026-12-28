@@ -65,6 +65,36 @@ u32 g16be(const Bytes &b, size_t off) { u8 t[2]; grab(b, off, t, 2); return rd16
 u32 g32be(const Bytes &b, size_t off) { u8 t[4]; grab(b, off, t, 4); return rd32be(t); }
 u64 g64be(const Bytes &b, size_t off) { u8 t[8]; grab(b, off, t, 8); return rd64be(t); }
 
+bool snap_skip(const Bytes &b, size_t &p, size_t n)
+{
+    /* SNAP_BAD is past any size, so a cursor that already failed fails here again */
+    if (p > b.size() || n > b.size() - p) {
+        p = SNAP_BAD;
+        return false;
+    }
+    p += n;
+    return true;
+}
+u32 snap_u8(const Bytes &b, size_t &p) { return snap_skip(b, p, 1) ? (u8)b[p - 1] : 0; }
+u32 snap_u32(const Bytes &b, size_t &p) { return snap_skip(b, p, 4) ? rd32le(b.data() + p - 4) : 0; }
+u64 snap_u64(const Bytes &b, size_t &p) { return snap_skip(b, p, 8) ? rd64le(b.data() + p - 8) : 0; }
+Bytes snap_bytes(const Bytes &b, size_t &p)
+{
+    size_t n = snap_u32(b, p);
+    return snap_skip(b, p, n) ? Bytes(b, p - n, n) : Bytes();
+}
+u32 snap_count(const Bytes &b, size_t &p, size_t item_size)
+{
+    u32 n = snap_u32(b, p);
+    if (p == SNAP_BAD)
+        return 0;
+    if (item_size && n > (b.size() - p) / item_size) {
+        p = SNAP_BAD;
+        return 0;
+    }
+    return n;
+}
+
 Bytes bytes_n(size_t n, u8 fill) { return Bytes(n, (char)fill); }
 
 static long long clamp_index(long long i, long long n)
@@ -656,12 +686,12 @@ static std::string narrow(const std::wstring &w)
     WideCharToMultiByte(CP_UTF8, 0, w.data(), (int)w.size(), &s[0], n, 0, 0);
     return s;
 }
-static FILE *open_file(const std::string &path, const char *mode)
+FILE *open_file(const std::string &path, const char *mode)
 {
     return _wfopen(widen(path).c_str(), widen(mode).c_str());
 }
 #else
-static FILE *open_file(const std::string &path, const char *mode) { return fopen(path.c_str(), mode); }
+FILE *open_file(const std::string &path, const char *mode) { return fopen(path.c_str(), mode); }
 #endif
 
 bool read_file(const std::string &path, Bytes &out)

@@ -166,7 +166,7 @@ std::string JsonValue::dumps() const
 /* ------------------------------------------------------------------ parse */
 class JsonParser {
 public:
-    JsonParser(const std::string &t) : s_(t), p_(0) {}
+    JsonParser(const std::string &t) : s_(t), p_(0), depth_(0) {}
 
     bool parse(JsonValue &out)
     {
@@ -180,6 +180,7 @@ public:
 private:
     const std::string &s_;
     size_t p_;
+    int depth_; /* the arrays and objects open around the value being read */
 
     void skip_ws()
     {
@@ -199,10 +200,14 @@ private:
         if (p_ >= s_.size())
             return false;
         char c = s_[p_];
-        if (c == '{')
-            return object(out);
-        if (c == '[')
-            return array(out);
+        if (c == '{' || c == '[') {
+            if (depth_ >= JSON_MAX_DEPTH)
+                return false; /* nested past any real document: see JSON_MAX_DEPTH */
+            depth_++;
+            const bool ok = c == '{' ? object(out) : array(out);
+            depth_--;
+            return ok;
+        }
         if (c == '"')
             return string_val(out);
         if (c == 't' || c == 'f')

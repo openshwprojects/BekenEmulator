@@ -5,6 +5,7 @@
 #include "esp/esp_acceptance.h"
 #include "netstack.h"
 #include "wifipeer.h"
+#include <stdio.h>
 
 /* Use the same offline station and IP stack as the CLI. No fabricated guest
  * replies, direct RAM writes or real network connections are involved. */

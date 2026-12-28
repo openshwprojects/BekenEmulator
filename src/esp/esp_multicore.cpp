@@ -84,9 +84,8 @@ bool EspMachine::core_clocked(unsigned core) const
     return !core || (core==1 && app_clocked_);
 }
 
-void EspMachine::update_core_controls()
+void EspMachine::update_core_controls_now()
 {
-    if((chip_!=esp::CHIP_ESP32 && chip_!=esp::CHIP_ESP32S3) || !core_controls_dirty_) return;
     core_controls_dirty_=false;
     if(chip_==esp::CHIP_ESP32S3) {
         std::map<u32,u32>::const_iterator ctrl_it=registers_.find(0x600c0000u);
@@ -160,9 +159,13 @@ bool EspMachine::core_runnable(unsigned core)
 
 bool EspMachine::select_runnable_core()
 {
-    for(unsigned i=0;i<core_count();++i) {
-        unsigned core=(next_core_+i)%core_count();
+    /* Runs once per instruction. next_core_ is already below the core count (step() keeps it so),
+     * which spares the division; the modulo stays for any other value. */
+    const unsigned n=core_count();
+    unsigned core=next_core_<n?next_core_:next_core_%n;
+    for(unsigned i=0;i<n;++i) {
         if(core_runnable(core)) { active_core_=core;return true; }
+        if(++core==n) core=0;
     }
     return false;
 }
@@ -184,6 +187,7 @@ bool EspMachine::pro_rom_bootstrap()
 {
     const bool s3=chip_==esp::CHIP_ESP32S3;
     if((chip_!=esp::CHIP_ESP32 && !s3) || active_core_!=0 || cpu_.pc()!=0x40000400 || !has_loaded_image_) return false;
+    if(s3)invalidate_esp32s3_mmu();
     esp::Image image=loaded_image_;
     const bool bootloader=loaded_bootloader_;
     esp::FlashImage parsed;
@@ -193,6 +197,7 @@ bool EspMachine::pro_rom_bootstrap()
     }
     for(size_t i=regions_.size();i>0;--i)
         if(regions_[i-1].flash_mapped)regions_.erase(regions_.begin()+(i-1));
+    region_hint_=~size_t(0);
     for(size_t i=0;i<image.segments.size();++i) {
         std::string err;
         if(!load_segment(image.segments[i],&err)) {
@@ -300,6 +305,7 @@ XtensaResult EspMachine::idle_until_event()
         if(cycles_to_clocked_device(candidate) && (!found || candidate<cycles)) {cycles=candidate;found=true;}
         if(!found) return XTENSA_WAIT;
         clock_skipped_cycles_+=cycles;
+        s3_gate_cycles_=0;
         advance_clocked_cores(cycles);
     }
     return XTENSA_OK;
@@ -310,6 +316,8 @@ XtensaResult EspMachine::step_core()
     XtensaCpu &current=active_cpu();
     XtensaResult result;
     const u32 pc=current.pc();
+    if(!hooks_.empty() && (hook_filter_[(pc>>2)&31]&(1u<<((pc>>7)&31))) && vhci_hook(pc,result))
+        return result;
     const u32 rom_end=chip_==esp::CHIP_ESP32?0x40070000u:(chip_==esp::CHIP_ESP32S3?0x40060000u:0x40010000u);
     if(pc>=0x40000000u && pc<rom_end) {
         const bool ram_boot=chip_==esp::CHIP_ESP32 && pc<0x40008000 &&
@@ -351,16 +359,19 @@ XtensaResult EspMachine::step()
 {
     if(apply_pending_reset())return XTENSA_OK;
     if(stopped_!=XTENSA_OK && stopped_!=XTENSA_WAIT) return stopped_;
-    advance_clocked_devices();
-    update_core_controls();
-    if(!update_esp32_rtc() || !update_esp32s3_rtc()) return stopped_=XTENSA_EXCEPTION;
-    if(apply_pending_reset())return XTENSA_OK;
-    update_esp32_interrupts();
-    update_esp32s3_interrupts();
-    if(stopped_!=XTENSA_OK && stopped_!=XTENSA_WAIT)return stopped_;
-    if(!update_esp8266_timers())return stopped_=XTENSA_MEMORY_FAULT;
-    advance_uart_interrupts();
-    if(apply_pending_reset())return XTENSA_OK;
+    if(chip_!=esp::CHIP_ESP32S3 || elapsed_cycles()>=s3_gate_cycles_) {
+        advance_clocked_devices();
+        update_core_controls();
+        if(!update_esp32_rtc() || !update_esp32s3_rtc()) return stopped_=XTENSA_EXCEPTION;
+        if(apply_pending_reset())return XTENSA_OK;
+        update_esp32_interrupts();
+        update_esp32s3_interrupts();
+        if(stopped_!=XTENSA_OK && stopped_!=XTENSA_WAIT)return stopped_;
+        if(!update_esp8266_timers())return stopped_=XTENSA_MEMORY_FAULT;
+        advance_uart_interrupts();
+        if(apply_pending_reset())return XTENSA_OK;
+        if(chip_==esp::CHIP_ESP32S3)close_esp32s3_gate();
+    } else update_core_controls();
     if(!select_runnable_core()) {
         const unsigned previous_resets=reset_count_;
         const XtensaResult idle=idle_until_event();
@@ -371,9 +382,21 @@ XtensaResult EspMachine::step()
     const u64 before=active_cpu().instructions();
     XtensaResult result=step_core();
     if(stopped_!=XTENSA_OK && stopped_!=XTENSA_WAIT)return stopped_;
-    advance_clocked_cores(active_cpu().instructions()-before,(int)active_core_);
+    {
+        const u64 cycles=(active_cpu().instructions()-before)*insn_cycles_;
+        /* Two cores: the other core is advance_clocked_cores' only pass that is not skipped, and an
+         * instruction's cycles never fill a counter turn - so that pass alone, without the call. */
+        if(core_count()==2 && active_core_<2 && cycles<=0xffffffffull) {
+            const unsigned other=1u-active_core_;
+            if(core_clocked(other)) cpu(other).advance_cycles((u32)cycles);
+        } else advance_clocked_cores(cycles,(int)active_core_);
+    }
     if(apply_pending_reset())return XTENSA_OK;
-    next_core_=(active_core_+1)%core_count();
+    {
+        /* (active_core_+1) % core_count() without a division for every instruction. */
+        const unsigned n=core_count(),following=active_core_+1;
+        next_core_=following<n?following:(following==n?0:following%n);
+    }
     if(result==XTENSA_WAIT) result=idle_until_event();
     return stopped_=result;
 }

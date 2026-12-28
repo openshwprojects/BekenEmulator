@@ -1,0 +1,5 @@
+.pio/
+.vscode/
+__pycache__/
+include/wifi_config.h
+include/ap_config.h

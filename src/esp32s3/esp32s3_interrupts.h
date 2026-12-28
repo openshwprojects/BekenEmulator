@@ -44,6 +44,10 @@ private:
     bool sources_[2][SOURCE_COUNT];
     u32 matrix_clk_[2], matrix_date_[2];
     u32 previous_edges_[2];
+public:
+    /* Tick values at which advance() next has work to do. */
+    void next_sync(u64 &apb, u64 &sys) const { apb = next_apb_; sys = next_sys_; }
+private:
     u64 observed_apb_, synced_apb_, next_apb_;
     u64 observed_sys_, synced_sys_, next_sys_;
 

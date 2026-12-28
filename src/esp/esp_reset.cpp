@@ -1,4 +1,5 @@
 #include "esp/esp_machine.h"
+#include "esp/esp_ble_hci.h"
 #include "esp/esp_spi.h"
 #include "esp32/esp32_rtc_io.h"
 
@@ -10,7 +11,7 @@ void EspMachine::request_reset(ResetDomain domain,unsigned mask,unsigned reason)
     else if(domain==reset_domain_) {reset_mask_|=mask;reset_reason_=reason;}
 }
 
-bool EspMachine::apply_pending_reset()
+bool EspMachine::apply_pending_reset_now()
 {
     if(reset_domain_==RESET_NONE)return false;
     const ResetDomain domain=reset_domain_;
@@ -46,17 +47,29 @@ bool EspMachine::apply_pending_reset()
                 retained[address]=i->second;
         }
         registers_.swap(retained);
+        invalidate_esp32s3_mmu();
         ledc_.reset();
-        for(unsigned i=0;i<2;++i)i2c_[i].reset();
+        for(unsigned i=0;i<2;++i){i2c_[i].reset();s3_i2c_[i].reset();}
+        s3_twai_.reset();
+        if(s3) {
+            /* The controller reloads every eFuse block at reset. */
+            s3_crypt_.reset_engine();
+            s3_efuse_.load();
+            s3_efuse_.take_changed();
+            sync_esp32s3_efuse();
+        }
         for(unsigned i=0;i<2;++i)spi_[i].reset(esp32_apb_ticks());
         hspi_.reset(esp32_apb_ticks());
         wifi_dma_.reset();
         wifi_tx_.reset();
+        s3_wifi_tx_.reset();
         ble_tx_.reset();
-        bluetooth_event_us_=~u64(0);ble_enabled_=false;
+        bluetooth_event_us_=s3_tsf_event_us_=~u64(0);ble_enabled_=false;
         interrupts_.reset();
         s3_interrupts_.reset();
         usb_rx_.clear();
+        usb_console_=false; /* the next boot log starts on UART0 again */
+        if(ble_hci_ && (mask&1u)) { ble_hci_->chip_reset(); vhci_callbacks_=0; bt_status_=0; }
         for(unsigned i=0;i<3;++i)uarts_[i].reset(chip_==esp::CHIP_ESP32,true,s3);
         /* The RTC clock mux survives a digital reset. Reuse the clock
          * controller's divider reset instead of assuming a PLL clock. */

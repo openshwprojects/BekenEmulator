@@ -75,6 +75,13 @@ EmulatorBackend *build_beken_backend(const std::string &path, const BuildOptions
         if (err) *err = "--psram-mb is not supported by the Beken backend.";
         return 0;
     }
+    if (!options.uart_tcp.empty() || options.realtime || options.insn_cycles ||
+        !options.elf_path.empty() || options.ble_central_port || !options.wifi_aps.empty() ||
+        !options.efuse_path.empty() || !options.flash_save_path.empty() || options.pc_profile || options.rom_boot) {
+        if (err) *err = "--uart-tcp, --realtime, --insn-cycles, --elf, --ble-central, --wifi-ap, --efuse and "
+                        "--flash-save, --pc-profile and --rom-boot are not supported by the Beken backend.";
+        return 0;
+    }
     BekenEmulator *machine = build_emulator(path, options, key, err, log, save_decrypted, exception_type);
     return machine ? new BekenBackend(machine) : 0;
 }

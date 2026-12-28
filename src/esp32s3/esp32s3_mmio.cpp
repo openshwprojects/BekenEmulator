@@ -1,4 +1,6 @@
 #include "esp/esp_machine.h"
+#include "esp32s3/esp32s3_crypto.h"
+#include "esp32s3/esp32s3_tsf.h"
 #include "crypto_prims.h"
 #include <stdio.h>
 
@@ -9,16 +11,13 @@ namespace {
 const u32 S3_SPI_STATUS = 0xff810000u, S3_SPI_STATUS2 = 0xff810004u, S3_SPI_POWER_DOWN = 0xff810008u;
 const u32 S3_RTC_WDT_DEADLINE = 0xffff2200u, S3_RTC_WDT_STAGE = 0xffff2208u;
 const u32 S3_TIMG_WDT_STATE = 0xffff2240u;
+const u32 S3_MMU_ABSENT = 0x10000u, S3_MMU_UNQUERIED = 0x20000u;
+const u32 S3_USB_SOF_CLEARED = 0xff810200u; /* private: ms of the last SOF clear */
 
 u32 stored(const std::map<u32, u32> &regs, u32 address, u32 initial = 0)
 {
     std::map<u32, u32>::const_iterator it = regs.find(address);
     return it == regs.end() ? initial : it->second;
-}
-
-u32 bswap32_word(u32 x)
-{
-    return ((x & 0xffu) << 24) | ((x & 0xff00u) << 8) | ((x >> 8) & 0xff00u) | ((x >> 24) & 0xffu);
 }
 
 u32 s3_rtc_slow_hz(const std::map<u32, u32> &regs)
@@ -69,8 +68,95 @@ void spimem_set_byte(std::map<u32, u32> &regs, u32 buf_base, unsigned idx, u8 va
     w = (w & ~(0xffu << shift)) | (u32(val) << shift);
 }
 
-bool spimem_command(std::map<u32, u32> &regs, Bytes &flash, const Bytes &psram,
-                    u32 base, u32 trigger, std::string &diag)
+/* Octal (OPI DTR) PSRAM on CS1, AP Memory APS6408L/APS12808L command set:
+ * 16-bit commands, 32-bit byte addresses and mode registers MR0..MR8. */
+const u32 S3_OPI_PSRAM_MR = 0xff810100u; /* private: written mode registers */
+
+u8 opi_psram_mode_register(const std::map<u32, u32> &regs, size_t size, unsigned index)
+{
+    std::map<u32, u32>::const_iterator it = regs.find(S3_OPI_PSRAM_MR + index * 4u);
+    if (it != regs.end()) return u8(it->second);
+    switch (index) {
+    case 1: return 0x0du; /* vendor: AP Memory */
+    case 2: {
+        /* density code, generation 1, good-die bit */
+        const u8 density = size <= 0x400000u ? 0x1u : size <= 0x800000u ? 0x3u
+                         : size <= 0x1000000u ? 0x5u : 0x7u;
+        return u8(0x80u | 0x08u | density);
+    }
+    default: return 0;
+    }
+}
+
+bool opi_psram_command(std::map<u32, u32> &regs, Bytes &psram, u32 buf_base,
+                       u32 command, u32 address, bool miso, unsigned rx, unsigned rx_offset,
+                       bool mosi, unsigned tx, unsigned tx_offset, std::string &diag)
+{
+    switch (command) {
+    case 0x4040u: /* mode register read: MR[a], MR[a+1], ... */
+        if (miso)
+            for (unsigned i = 0; i < rx; ++i)
+                spimem_set_byte(regs, buf_base, rx_offset + i,
+                                opi_psram_mode_register(regs, psram.size(), (address + i) & 0xffu));
+        return true;
+    case 0xc0c0u: { /* mode register write: first data byte, MR1..MR3 are read-only */
+        const unsigned index = address & 0xffu;
+        if (mosi && tx && index != 1u && index != 2u && index != 3u)
+            regs[S3_OPI_PSRAM_MR + index * 4u] = spimem_buf_byte(regs, buf_base, tx_offset);
+        return true;
+    }
+    case 0x0000u: case 0x2020u: /* sync / linear burst read */
+        if (!miso) return true;
+        if (address > psram.size() || rx > psram.size() - address) {
+            diag = "ESP32-S3 octal PSRAM read exceeds PSRAM bounds";
+            return false;
+        }
+        for (unsigned i = 0; i < rx; ++i)
+            spimem_set_byte(regs, buf_base, rx_offset + i, (u8)psram[address + i]);
+        return true;
+    case 0x8080u: case 0xa0a0u: /* sync / linear burst write */
+        if (!mosi) return true;
+        if (address > psram.size() || tx > psram.size() - address) {
+            diag = "ESP32-S3 octal PSRAM write exceeds PSRAM bounds";
+            return false;
+        }
+        for (unsigned i = 0; i < tx; ++i)
+            psram[address + i] = (char)spimem_buf_byte(regs, buf_base, tx_offset + i);
+        return true;
+    case 0xffffu: /* global reset */
+        for (unsigned i = 0; i < 9u; ++i) regs.erase(S3_OPI_PSRAM_MR + i * 4u);
+        return true;
+    default: {
+        char msg[96];
+        snprintf(msg, sizeof(msg), "unsupported ESP32-S3 octal PSRAM command 0x%04x", (unsigned)command);
+        diag = msg;
+        return false;
+    }
+    }
+}
+
+/* The address a flash chip latches for a user-mode command: the bits clocked
+ * in the address phase (USER1.USR_ADDR_BITLEN + 1), continued by the data
+ * phase when the address phase is shorter than the command needs. ESP-IDF's
+ * S3 driver erases this way: a 16-bit address phase and the low address byte
+ * in a one-byte MOSI phase, so that the flash write-protection check applies. */
+size_t spimem_wire_address(const std::map<u32, u32> &regs, u32 base, u32 user_reg,
+                           unsigned tx, unsigned tx_offset, unsigned bits_needed)
+{
+    const u32 addr_reg = stored(regs, base + 0x04u, 0);
+    const unsigned addr_bits = (user_reg & (1u << 30))
+        ? ((stored(regs, base + 0x1cu, 0x5c000007u) >> 26) & 0x3fu) + 1u : 0u;
+    u64 wire = addr_bits >= 32u ? u64(addr_reg) : (u64(addr_reg) & ((u64(1) << addr_bits) - 1u));
+    unsigned bits = addr_bits;
+    for (unsigned i = 0; bits < bits_needed && (user_reg & (1u << 27)) && i < tx; ++i, bits += 8u)
+        wire = (wire << 8) | spimem_buf_byte(regs, base + 0x58u, tx_offset + i);
+    if (bits > bits_needed) wire >>= bits - bits_needed;
+    return size_t(wire);
+}
+
+bool spimem_command(std::map<u32, u32> &regs, Bytes &flash, Bytes &psram,
+                    u32 base, u32 trigger, std::string &diag,
+                    const Esp32s3FlashCrypt *xts, size_t &dirty_from, size_t &dirty_to)
 {
     if (!trigger) return true;
     const u32 cmd_bits = trigger & 0xfffc0000u;
@@ -123,6 +209,13 @@ bool spimem_command(std::map<u32, u32> &regs, Bytes &flash, const Bytes &psram,
 
     /* CS0 is onboard NOR flash; CS1 is optional external PSRAM. */
     if (misc_reg & 1u) {
+        /* A 16-bit command phase addresses octal PSRAM; 8-bit is quad PSRAM. */
+        if (!(misc_reg & 2u) && !psram.empty() && user && (user_reg & (1u << 31)) &&
+            ((user2_reg >> 28) & 0xfu) == 15u)
+            return opi_psram_command(regs, psram, buf_base, user2_reg & 0xffffu,
+                                     (user_reg & (1u << 30)) ? addr_reg : 0u,
+                                     (user_reg & (1u << 28)) != 0, rx, rx_offset,
+                                     (user_reg & (1u << 27)) != 0, tx, tx_offset, diag);
         if (!(misc_reg & 2u) && !psram.empty() && opcode == 0x9f) {
             /* Espressif ESP-PSRAM64 / AP Memory JEDEC ID */
             const u8 id[6] = {0x0du, 0x5du, 0x50u, 0x01u, 0x00u, 0x00u};
@@ -201,6 +294,21 @@ bool spimem_command(std::map<u32, u32> &regs, Bytes &flash, const Bytes &psram,
         return true;
     case 0x02: case 0x32: case 0x12: case 0x34:
         if (!(stored(regs, S3_SPI_STATUS) & 2u)) return true;
+        if (xts) {
+            /* Manual flash encryption: the released ciphertext goes to the
+             * address the engine latched, whatever the SPI registers say. */
+            const size_t at = xts->released_address();
+            const Bytes &data = xts->released_data();
+            if (at > flash.size() || data.size() > flash.size() - at) {
+                diag = "ESP32-S3 encrypted program exceeds flash bounds";
+                return false;
+            }
+            for (size_t i = 0; i < data.size(); ++i) flash[at + i] = (char)((u8)flash[at + i] & (u8)data[i]);
+            dirty_from = at; dirty_to = at + data.size();
+            regs[S3_SPI_STATUS] &= ~2u;
+            return true;
+        }
+        dirty_from = physical & ~size_t(255); dirty_to = dirty_from + 256;
         for (unsigned i = 0; i < tx; ++i) {
             const size_t at = (physical & ~size_t(255)) | ((physical + i) & 255);
             if (at >= flash.size()) {
@@ -220,12 +328,16 @@ bool spimem_command(std::map<u32, u32> &regs, Bytes &flash, const Bytes &psram,
                          : opcode == 0x52 ? 0x8000u
                          : (opcode == 0xd8 || opcode == 0xdc) ? 0x10000u
                          : flash.size();
-        const size_t start = (opcode == 0xc7 || opcode == 0x60) ? 0u : (physical & ~(len - 1));
+        const size_t at = user ? spimem_wire_address(regs, base, user_reg, tx, tx_offset,
+                                                     (opcode == 0x21 || opcode == 0xdc) ? 32u : 24u)
+                               : physical;
+        const size_t start = (opcode == 0xc7 || opcode == 0x60) ? 0u : (at & ~(len - 1));
         if (start > flash.size() || len > flash.size() - start) {
             diag = "ESP32-S3 SPIMEM erase exceeds flash bounds";
             return false;
         }
         flash.replace(start, len, len, '\xff');
+        dirty_from = start; dirty_to = start + len;
         regs[S3_SPI_STATUS] &= ~2u;
         return true;
     }
@@ -269,7 +381,14 @@ bool s3_emi_hw_bits(u32 address, u32 &hw_bits)
 u64 EspMachine::esp32s3_systimer_ticks() const
 {
     /* 16 MHz monotonic counter derived from guest instruction/skipped cycles. */
-    const u64 cycles = cpu_instructions() - clock_origin_instructions_ + clock_skipped_cycles_;
+    const u64 cycles = elapsed_cycles();
+    /* Normal PLL clocks are integer multiples of 16 MHz. These divisions
+     * preserve floor(16 * cycles / MHz) without the generic div/mod pair. */
+    switch (cpu_mhz_) {
+    case 80u: return delay_us_ * 16ull + cycles / 5u;
+    case 160u: return delay_us_ * 16ull + cycles / 10u;
+    case 240u: return delay_us_ * 16ull + cycles / 15u;
+    }
     return delay_us_ * 16ull + (cycles / cpu_mhz_) * 16ull + ((cycles % cpu_mhz_) * 16ull) / cpu_mhz_;
 }
 
@@ -282,14 +401,39 @@ bool EspMachine::cycles_for_systimer_ticks(u64 ticks, u64 &cycles) const
     return true;
 }
 
+void EspMachine::invalidate_esp32s3_mmu()
+{
+    for (unsigned i = 0; i < 512u; ++i) s3_mmu_cache_[i] = S3_MMU_UNQUERIED;
+    s3_cache_control_ = 4u;
+}
+
+u32 EspMachine::esp32s3_mmu_mapping(unsigned entry)
+{
+    u32 &mapping = s3_mmu_cache_[entry];
+    if (mapping & S3_MMU_UNQUERIED) {
+        const std::map<u32, u32>::const_iterator cell = registers_.find(0x600c5000u + entry * 4u);
+        mapping = cell == registers_.end() ? (S3_MMU_ABSENT | 0x4000u) : cell->second;
+    }
+    return mapping;
+}
+
+u32 EspMachine::esp32s3_cache_controls()
+{
+    if (s3_cache_control_ & 4u)
+        s3_cache_control_ = (stored(registers_, 0x600c4000u, 1u) & 1u) |
+                           ((stored(registers_, 0x600c4060u, 1u) & 1u) << 1);
+    return s3_cache_control_;
+}
+
 const u8 *EspMachine::esp32s3_mmu_fetch(u32 address)
 {
     if (address < 0x42000000u || address >= 0x44000000u || (address & 0xffffu) > 0xfffdu) return 0;
-    if (!(stored(registers_, 0x600c4060u, 1u) & 1u)) return 0;
+    if (!(esp32s3_cache_controls() & 2u)) return 0;
     const unsigned entry = (address & 0x01ffffffu) >> 16;
-    const u32 mapping = stored(registers_, 0x600c5000u + entry * 4u, 0x4000u);
+    const u32 mapping = esp32s3_mmu_mapping(entry);
     if (mapping & 0x4000u) return 0;
     const size_t physical = (size_t(mapping & 0x3fffu) << 16) | (address & 0xffffu);
+    if (s3_decrypt_ && !(mapping & 0x8000u)) return s3_crypt_.view(physical, 3);
     const Bytes &backing = (mapping & 0x8000u) ? psram_ : flash_;
     if (physical + 3 > backing.size()) return 0;
     return (const u8 *)backing.data() + physical;
@@ -305,14 +449,13 @@ bool EspMachine::esp32s3_mmu_read(u32 address, unsigned size, u32 &value,
         handled = true;
         return fault("ESP32-S3 DROM/DCache window is not executable", address);
     }
-    const u32 ctrl = icache ? stored(registers_, 0x600c4060u, 1u) : stored(registers_, 0x600c4000u, 1u);
-    if (!(ctrl & 1u)) {
+    if (!(esp32s3_cache_controls() & (icache ? 2u : 1u))) {
         handled = true;
         return fault(icache ? "ESP32-S3 instruction cache disabled" : "ESP32-S3 data cache disabled", address);
     }
     const unsigned first_entry = (address & 0x01ffffffu) >> 16;
-    const u32 first_cell = 0x600c5000u + first_entry * 4u;
-    if (registers_.find(first_cell) == registers_.end()) {
+    const u32 first_mapping = esp32s3_mmu_mapping(first_entry);
+    if (first_mapping & S3_MMU_ABSENT) {
         Region *r = region(address, size);
         if (r && (!instruction || r->executable)) {
             handled = false;
@@ -321,6 +464,18 @@ bool EspMachine::esp32s3_mmu_read(u32 address, unsigned size, u32 &value,
     }
     handled = true;
     value = 0;
+    /* Most reads stay on one page. Keep the byte-wise path below for boundary
+     * faults, including its precise failing address and partial read value. */
+    if (!(first_mapping & 0x4000u) && size <= 0x10000u - (address & 0xffffu)) {
+        const size_t physical = (size_t(first_mapping & 0x3fffu) << 16) | (address & 0xffffu);
+        const Bytes &backing = (first_mapping & 0x8000u) ? psram_ : flash_;
+        if (physical <= backing.size() && size <= backing.size() - physical) {
+            const u8 *bytes = (s3_decrypt_ && !(first_mapping & 0x8000u))
+                ? s3_crypt_.view(physical, size) : (const u8 *)backing.data() + physical;
+            for (unsigned i = 0; i < size; ++i) value |= u32(bytes[i]) << (i * 8);
+            return true;
+        }
+    }
     for (unsigned i = 0; i < size; ++i) {
         const u32 cur = address + i;
         const bool cur_d = cur >= 0x3c000000u && cur < 0x3e000000u;
@@ -328,7 +483,7 @@ bool EspMachine::esp32s3_mmu_read(u32 address, unsigned size, u32 &value,
         if (cur_d != dcache || cur_i != icache)
             return fault("ESP32-S3 MMU read crosses cache window", cur);
         const unsigned entry = (cur & 0x01ffffffu) >> 16;
-        const u32 mapping = stored(registers_, 0x600c5000u + entry * 4u, 0x4000u);
+        const u32 mapping = esp32s3_mmu_mapping(entry);
         if (mapping & 0x4000u) return fault("invalid ESP32-S3 cache MMU entry", cur);
         const size_t physical = (size_t(mapping & 0x3fffu) << 16) | (cur & 0xffffu);
         if (mapping & 0x8000u) {
@@ -336,7 +491,8 @@ bool EspMachine::esp32s3_mmu_read(u32 address, unsigned size, u32 &value,
             value |= u32((u8)psram_[physical]) << (i * 8);
         } else {
             if (physical >= flash_.size()) return fault("ESP32-S3 MMU mapping exceeds flash", cur);
-            value |= u32((u8)flash_[physical]) << (i * 8);
+            const u8 *plain = s3_decrypt_ ? s3_crypt_.view(physical, 1) : 0;
+            value |= u32(plain ? *plain : (u8)flash_[physical]) << (i * 8);
         }
     }
     return true;
@@ -346,7 +502,7 @@ bool EspMachine::esp32s3_mmu_write(u32 address, unsigned size, u32 value, bool &
 {
     if (address < 0x3c000000u || address >= 0x3e000000u) { handled = false; return false; }
     handled = true;
-    if (!(stored(registers_, 0x600c4000u, 1u) & 1u))
+    if (!(esp32s3_cache_controls() & 1u))
         return fault("ESP32-S3 data cache disabled", address);
     size_t targets[4];
     for (unsigned i = 0; i < size; ++i) {
@@ -354,7 +510,7 @@ bool EspMachine::esp32s3_mmu_write(u32 address, unsigned size, u32 value, bool &
         if (cur < 0x3c000000u || cur >= 0x3e000000u)
             return fault("ESP32-S3 PSRAM write crosses cache window", cur);
         const unsigned entry = (cur & 0x01ffffffu) >> 16;
-        const u32 mapping = stored(registers_, 0x600c5000u + entry * 4u, 0x4000u);
+        const u32 mapping = esp32s3_mmu_mapping(entry);
         if (mapping & 0x4000u) return fault("invalid ESP32-S3 cache MMU entry", cur);
         if (!(mapping & 0x8000u)) return fault("ESP32-S3 flash DROM is read-only", cur);
         targets[i] = (size_t(mapping & 0x3fffu) << 16) | (cur & 0xffffu);
@@ -368,6 +524,7 @@ bool EspMachine::esp32s3_mmu_write(u32 address, unsigned size, u32 value, bool &
 bool EspMachine::update_esp32s3_rtc()
 {
     if (chip_ != esp::CHIP_ESP32S3) return true;
+    if (rtc_check_apb_ticks_ == ~u64(0) && rtc_check_us_ == ~u64(0)) return true;
     const u64 apb_now = esp32_apb_ticks(), us_now = elapsed_us();
     if (apb_now < rtc_check_apb_ticks_ && us_now < rtc_check_us_) return true;
     rtc_check_apb_ticks_ = rtc_check_us_ = ~u64(0);
@@ -421,7 +578,7 @@ bool EspMachine::cycles_to_esp32s3_rtc(u64 &cycles) const
 {
     if (chip_ != esp::CHIP_ESP32S3) return false;
     bool found = false;
-    const u64 fraction = (cpu_instructions() - clock_origin_instructions_ + clock_skipped_cycles_) % cpu_mhz_;
+    const u64 fraction = (elapsed_cycles()) % cpu_mhz_;
     if (stored(registers_, 0x60008098u, 0x00023214u) & 0x80000000u) {
         const u64 deadline = deadline_at(registers_, S3_RTC_WDT_DEADLINE);
         const u64 rem = deadline > elapsed_us() ? deadline - elapsed_us() : 0;
@@ -447,10 +604,66 @@ bool EspMachine::cycles_to_esp32s3_rtc(u64 &cycles) const
     return found;
 }
 
+void EspMachine::update_esp32s3_tsf()
+{
+    esp32s3_tsf::advance(registers_, elapsed_us());
+    s3_tsf_event_us_ = ~u64(0);
+    esp32s3_tsf::next_event(registers_, s3_tsf_event_us_);
+    /* ESP-IDF ic_enable routes WIFI_PWR_INTR_SOURCE (2) and WIFI_MAC (0)
+     * to the same CPU ISR, which reads both WDEV interrupt-status blocks. */
+    s3_interrupts_.set_source(2u, esp32s3_tsf::interrupt_pending(registers_));
+}
+
 void EspMachine::update_esp32s3_interrupts()
 {
     if (chip_ != esp::CHIP_ESP32S3) return;
     s3_interrupts_.advance(esp32_apb_ticks(), esp32s3_systimer_ticks(), xtal_mhz_, apb_frequency());
+    if (s3_tsf_event_us_ != ~u64(0) && s3_tsf_event_us_ <= elapsed_us()) update_esp32s3_tsf();
+    if (s3_wifi_tx_.pending() && s3_wifi_tx_.due(elapsed_us()) &&
+        s3_wifi_tx_.advance(registers_, wifi_air_if_ready(), elapsed_us())) {
+        s3_interrupts_.set_source(0u, (register_value(0x60033c3cu) & register_value(0x60033c34u)) != 0);
+    }
+}
+
+void EspMachine::close_esp32s3_gate()
+{
+    /* Every deadline the per-step S3 bookkeeping tests, in CPU cycles. Ticks
+     * convert with the same helpers the idle skip uses. They ignore the
+     * current sub-tick phase, so a margin of one microsecond (longer than one
+     * APB or SYSTIMER tick) keeps the gate opening early, never late. */
+    u64 best = ~u64(0), candidate;
+    const u64 apb_now = esp32_apb_ticks(), sys_now = esp32s3_systimer_ticks(), us_now = elapsed_us();
+    u64 next_apb, next_sys;
+    s3_interrupts_.next_sync(next_apb, next_sys);
+    if (rtc_check_apb_ticks_ < next_apb) next_apb = rtc_check_apb_ticks_;
+    if (next_apb != ~u64(0) &&
+        cycles_for_apb_ticks(next_apb > apb_now ? next_apb - apb_now : 0, candidate) && candidate < best)
+        best = candidate;
+    if (next_sys != ~u64(0) &&
+        cycles_for_systimer_ticks(next_sys > sys_now ? next_sys - sys_now : 0, candidate) && candidate < best)
+        best = candidate;
+    u64 next_us = rtc_check_us_;
+    if (s3_tsf_event_us_ < next_us) next_us = s3_tsf_event_us_;
+    u64 deadline;
+    if (s3_wifi_tx_.next_event(deadline) && deadline < next_us) next_us = deadline;
+    for (size_t i = 0; i < clocked_devices_.size(); ++i)
+        if (clocked_devices_[i]->next_event_us(deadline) && deadline < next_us) next_us = deadline;
+    if (next_us != ~u64(0) &&
+        cycles_for_us(next_us > us_now ? next_us - us_now : 0, candidate) && candidate < best)
+        best = candidate;
+    for (unsigned i = 0; i < 3; ++i) {
+        u64 delta;
+        if ((uarts_[i].has_pending_line() || uarts_[i].has_pending_timeout()) &&
+            uarts_[i].next_event_ticks(apb_now, apb_frequency(), delta) &&
+            cycles_for_apb_ticks(delta, candidate) && candidate < best)
+            best = candidate;
+        if (uarts_[i].has_pending_timeout() && !uarts_[i].next_event_ticks(apb_now, apb_frequency(), delta))
+            best = 0; /* a timeout without a computable deadline: keep checking */
+    }
+    if (best == ~u64(0)) { s3_gate_cycles_ = ~u64(0); return; }
+    const u64 now = elapsed_cycles();
+    best = best > cpu_mhz_ ? best - cpu_mhz_ : 0;
+    s3_gate_cycles_ = best > ~u64(0) - now ? ~u64(0) : now + best;
 }
 
 bool EspMachine::cycles_to_esp32s3_interrupt(u64 &cycles) const
@@ -469,6 +682,52 @@ bool EspMachine::cycles_to_esp32s3_interrupt(u64 &cycles) const
         found = true;
     }
     return found;
+}
+
+void EspMachine::sync_esp32s3_efuse()
+{
+    /* A READ command reloads the same key most of the time; keep the
+     * decrypted view unless the key itself changed. */
+    const Bytes key = s3_efuse_.xts_key();
+    if (key != s3_xts_key_) {
+        s3_xts_key_ = key;
+        s3_crypt_.set_key(key);
+    }
+    s3_decrypt_ = s3_efuse_.flash_encryption() && s3_crypt_.has_key();
+    const Bytes seen = s3_efuse_.image();
+    if (seen != efuse_seen_) {
+        if (!efuse_seen_.empty()) ++efuse_generation_;
+        efuse_seen_ = seen;
+    }
+}
+
+bool EspMachine::set_efuse_image(const Bytes &image)
+{
+    if (chip_ != esp::CHIP_ESP32S3 || !s3_efuse_.set_image(image)) return false;
+    s3_efuse_.take_changed();
+    efuse_seen_.clear();
+    sync_esp32s3_efuse();
+    return true;
+}
+
+std::string EspMachine::efuse_summary() const
+{
+    if (chip_ != esp::CHIP_ESP32S3) return std::string();
+    std::string purposes;
+    for (unsigned key = 0; key < 6; ++key) purposes += strf(key ? ",%u" : "%u", s3_efuse_.key_purpose(key));
+    return strf("SPI_BOOT_CRYPT_CNT=%u (flash encryption %s), SECURE_BOOT_EN=%u, KEY_PURPOSE=%s, "
+                "RD_DIS=0x%02x, DIS_DOWNLOAD_MODE=%u, SECURE_VERSION=%u",
+                s3_efuse_.field(0, 82, 3), s3_efuse_.flash_encryption() ? "on" : "off",
+                s3_efuse_.field(0, 116, 1), purposes.c_str(), s3_efuse_.field(0, 32, 7),
+                s3_efuse_.field(0, 128, 1), s3_efuse_.field(0, 142, 16));
+}
+
+u32 EspMachine::usb_serial_sof() const
+{
+    /* USB_SERIAL_JTAG_SOF_INT_RAW: a host is attached and polls every 1 ms. */
+    std::map<u32, u32>::const_iterator it = registers_.find(S3_USB_SOF_CLEARED);
+    if (it == registers_.end()) return 2u;
+    return u32(elapsed_us() / 1000u) != it->second ? 2u : 0u;
 }
 
 bool EspMachine::esp32s3_mmio_read(u32 address, u32 &value)
@@ -595,22 +854,22 @@ bool EspMachine::esp32s3_mmio_read(u32 address, u32 &value)
     }
 
     /* EFUSE (0x60007000 .. 0x600071fc). */
-    if (address >= 0x60007000u && address < 0x60007200u) {
-        const u32 off = address - 0x60007000u;
-        switch (off) {
-        case 0x044: value = 0x00000053u; return true; /* MAC 02:00:00:00:00:53 low 32 bits */
-        case 0x048: value = 0x00000200u; return true; /* MAC high 16 bits, default SPI pads (0) */
-        case 0x050: value = 2u << 24; return true;    /* BLK_VERSION_MINOR = 2 */
-        case 0x058: value = 25u << 11; return true;   /* DIG_DBIAS_HVT = 25 */
-        case 0x06c: value = 1u | (80u << 13); return true; /* BLK_VERSION_MAJOR = 1, OCODE = 80 */
-        case 0x1d0: case 0x1d4: value = 0; return true; /* STATUS=IDLE, CMD self-cleared */
-        case 0x1dc: value = stored(registers_, 0x600071d8u) & stored(registers_, 0x600071e0u); return true;
-        case 0x1fc: value = stored(registers_, address, 0x02101180u); return true;
-        default: value = stored(registers_, address, 0); return true;
-        }
-    }
+    if (address >= 0x60007000u && address < 0x60007200u)
+        return s3_efuse_.read(address - 0x60007000u, value);
 
-    /* Hardware RNG (WDEV_RND_REG at 0x6003507c and surrounding clock/test block). */
+    /* Flash encryption engine, AES_XTS_* (0x600cc000 .. 0x600cc0ff). */
+    if (address >= 0x600cc000u && address < 0x600cc100u)
+        return s3_crypt_.read(address - 0x600cc000u, value);
+
+    /* WDEV microsecond clock, TSF timer & hardware RNG (0x60035000 .. 0x600350fc). */
+    if (esp32s3_tsf::read(registers_, address, elapsed_us(), value)) {
+        update_esp32s3_tsf();
+        return true;
+    }
+    if (address == 0x60035000u) {
+        value = u32(elapsed_us());
+        return true;
+    }
     if (address == 0x6003507cu) {
         random_ ^= random_ << 13;
         random_ ^= random_ >> 17;
@@ -637,8 +896,8 @@ bool EspMachine::esp32s3_mmio_read(u32 address, u32 &value)
         case 0x04:
             value = 2u | (usb_rx_.empty() ? 0u : 4u); /* SERIAL_IN_EP_DATA_FREE | DATA_AVAIL */
             return true;
-        case 0x08: value = stored(registers_, address, 8u); return true;
-        case 0x0c: value = stored(registers_, 0x60038008u, 8u) & stored(registers_, 0x60038010u); return true;
+        case 0x08: value = stored(registers_, address, 8u) | usb_serial_sof(); return true;
+        case 0x0c: value = (stored(registers_, 0x60038008u, 8u) | usb_serial_sof()) & stored(registers_, 0x60038010u); return true;
         case 0x10: value = stored(registers_, address, 0); return true;
         case 0x14: value = 0; return true;
         case 0x18: value = stored(registers_, address, 0x00000249u); return true;
@@ -647,16 +906,9 @@ bool EspMachine::esp32s3_mmio_read(u32 address, u32 &value)
         }
     }
 
-    /* SHA Engine (0x6003b000 .. 0x6003b0fc). */
-    if (address >= 0x6003b000u && address < 0x6003b100u) {
-        const u32 off = address - 0x6003b000u;
-        if (off == 0x10u || off == 0x14u || off == 0x18u || off == 0x24u) {
-            value = 0; /* synchronous completion: BUSY=0 */
-            return true;
-        }
-        value = stored(registers_, address, 0);
-        return true;
-    }
+    /* Hardware Crypto Accelerators: AES (0x6003a000), SHA (0x6003b000), RSA/MPI (0x6003c000). */
+    if (esp32s3_crypto::handles(address))
+        return esp32s3_crypto::read(registers_, address, value);
 
     /* SYSCON / APB_CTRL (0x60026000 .. 0x600263fc). */
     if (address >= 0x60026000u && address < 0x60026400u) {
@@ -701,31 +953,20 @@ bool EspMachine::esp32s3_mmio_read(u32 address, u32 &value)
         }
     }
 
+    /* TWAI (0x6002b000, IRQ 37). */
+    if (address >= 0x6002b000u && address < 0x6002b080u) {
+        s3_twai_.read(address & 0x7fu, value);
+        s3_interrupts_.set_source(37u, s3_twai_.interrupt());
+        return true;
+    }
+
     /* I2C0 (0x60013000, IRQ 42) & I2C1 (0x60027000, IRQ 43). */
     if ((address >= 0x60013000u && address < 0x60013100u) ||
         (address >= 0x60027000u && address < 0x60027100u)) {
-        const u32 base = address & ~0xffu;
-        const u32 off = address - base;
-        switch (off) {
-        case 0x04: value = stored(registers_, address, 0x0000020bu) & ~0x0c20u; return true;
-        case 0x08: value = (stored(registers_, address, 0x0000c000u) & 0x00003f00u) | 0x0000c000u; return true;
-        case 0x0c: value = stored(registers_, address, 0x00000010u); return true;
-        case 0x18: value = stored(registers_, address, 0x0000408bu) & ~0x3000u; return true;
-        case 0x1c: {
-            const u32 sr = stored(registers_, base + 0x08u, 0x0000c000u);
-            const unsigned cnt = (sr >> 8) & 0x3fu;
-            if (cnt) registers_[base + 0x08u] = (sr & ~0x3f00u) | ((cnt - 1u) << 8);
-            value = 0;
-            return true;
-        }
-        case 0x20: value = stored(registers_, address, 2u); return true;
-        case 0x24: value = 0; return true;
-        case 0x28: value = stored(registers_, address, 0); return true;
-        case 0x2c: value = stored(registers_, base + 0x20u, 2u) & stored(registers_, base + 0x28u, 0); return true;
-        case 0x54: value = stored(registers_, address, 0x00200000u); return true;
-        case 0xf8: value = stored(registers_, address, 0x20070201u); return true;
-        default: value = stored(registers_, address, 0); return true;
-        }
+        const unsigned idx = address >= 0x60027000u ? 1u : 0u;
+        s3_i2c_[idx].read(address & 0xffu, esp32_apb_ticks(), value);
+        s3_interrupts_.set_source(42u + idx, s3_i2c_[idx].interrupt());
+        return true;
     }
 
     /* GDMA 5-channel controller (0x6003f000 .. 0x6003f3fc, RX IRQs 66..70, TX IRQs 71..75). */
@@ -800,7 +1041,7 @@ bool EspMachine::esp32s3_mmio_read(u32 address, u32 &value)
             value = stored(registers_, address, 0) | 0x00010000u; /* FE IQ_EST_DONE */
             return true;
         }
-        if (address == 0x60008844u) {
+        if (address == 0x60008850u) {
             /* SENS_SAR_TSENS_CTRL_REG: TSENS_READY=1, nominal 128 code */
             value = stored(registers_, address, 0x00409080u) | (1u << 8);
             return true;
@@ -844,6 +1085,10 @@ bool EspMachine::esp32s3_mmio_read(u32 address, u32 &value)
             value = 0x09001b00u; /* RWBLE v9 BLE_VERSION_REG */
             return true;
         }
+        if (address == 0x60033c40u || address == 0x60033ca4u || address == 0x60033cacu) {
+            value = 0;
+            return true;
+        }
         if (address == 0x60033d14u || address == 0x60033d24u) {
             value = stored(registers_, address, 0) | 1u; /* WDEV hal_mac_init ready */
             return true;
@@ -863,11 +1108,16 @@ bool EspMachine::esp32s3_mmio_read(u32 address, u32 &value)
 bool EspMachine::esp32s3_mmio_write(u32 address, u32 value)
 {
     if (address & 3u) return false;
+    if (esp32s3_tsf::write(registers_, address, value, elapsed_us())) {
+        update_esp32s3_tsf();
+        return true;
+    }
     rtc_check_apb_ticks_ = rtc_check_us_ = 0;
 
     /* Shared 512-entry Cache MMU table (0x600c5000 .. 0x600c57fc). */
     if (address >= 0x600c5000u && address < 0x600c5800u) {
         registers_[address] = value & 0xffffu;
+        s3_mmu_cache_[(address - 0x600c5000u) / 4u] = value & 0xffffu;
         return true;
     }
 
@@ -878,6 +1128,7 @@ bool EspMachine::esp32s3_mmio_write(u32 address, u32 value)
         else if (off == 0x088u) registers_[address] = 2u; /* ICACHE_SYNC_DONE */
         else if (off == 0x01cu || off == 0x07cu) registers_[address] = 4u;
         else registers_[address] = value;
+        if (off == 0x000u || off == 0x060u) s3_cache_control_ = 4u;
         if (off == 0x060u) cache_enabled_ = (value & 1u) != 0;
         return true;
     }
@@ -886,6 +1137,13 @@ bool EspMachine::esp32s3_mmio_write(u32 address, u32 value)
     if (address >= 0x600c0000u && address < 0x600c1000u) {
         const u32 off = address - 0x600c0000u;
         if (off == 0x000u || off == 0x004u) core_controls_dirty_ = true;
+        if (off == 0x024u) {
+            if (value & (1u << 1)) esp32s3_crypto::reset_aes(registers_, s3_interrupts_);
+            if (value & (1u << 2)) esp32s3_crypto::reset_sha(registers_, s3_interrupts_);
+            if (value & (1u << 3)) esp32s3_crypto::reset_rsa(registers_, s3_interrupts_);
+            registers_[address] = value;
+            return true;
+        }
         if (off >= 0x030u && off <= 0x03cu) {
             const unsigned idx = (off - 0x030u) / 4u;
             registers_[address] = value & 1u;
@@ -923,7 +1181,14 @@ bool EspMachine::esp32s3_mmio_write(u32 address, u32 value)
         (address >= 0x60003000u && address < 0x60003400u)) {
         const u32 base = address & ~0x3ffu;
         const u32 off = address - base;
-        if (off == 0x000u) return spimem_command(registers_, flash_, psram_, base, value, diagnostic_);
+        if (off == 0x000u) {
+            size_t dirty_from = 0, dirty_to = 0;
+            const bool manual = base == 0x60002000u && (stored(registers_, 0x600c004cu) & 1u) && s3_crypt_.released();
+            const bool ok = spimem_command(registers_, flash_, psram_, base, value, diagnostic_,
+                                           manual ? &s3_crypt_ : 0, dirty_from, dirty_to);
+            if (dirty_from < dirty_to) s3_crypt_.invalidate(dirty_from, dirty_to);
+            return ok;
+        }
         if (off == 0x010u) { registers_[address] = value & ~0x80000000u; return true; }
         registers_[address] = value;
         return true;
@@ -998,25 +1263,16 @@ bool EspMachine::esp32s3_mmio_write(u32 address, u32 value)
 
     /* EFUSE (0x60007000 .. 0x600071fc). */
     if (address >= 0x60007000u && address < 0x60007200u) {
-        const u32 off = address - 0x60007000u;
-        if (off == 0x1d4u) {
-            if (value & 1u) registers_[0x600071d8u] |= 1u; /* READ_DONE_INT_RAW */
-            s3_interrupts_.set_source(36u, (stored(registers_, 0x600071d8u) & stored(registers_, 0x600071e0u)) != 0);
-            return true;
-        }
-        if (off == 0x1e0u) {
-            registers_[address] = value & 3u;
-            s3_interrupts_.set_source(36u, (stored(registers_, 0x600071d8u) & (value & 3u)) != 0);
-            return true;
-        }
-        if (off == 0x1e4u) {
-            registers_[0x600071d8u] &= ~(value & 3u);
-            s3_interrupts_.set_source(36u, (stored(registers_, 0x600071d8u) & stored(registers_, 0x600071e0u)) != 0);
-            return true;
-        }
-        registers_[address] = value;
+        s3_efuse_.write(address - 0x60007000u, value);
+        s3_interrupts_.set_source(36u, s3_efuse_.interrupt());
+        if (s3_efuse_.take_changed()) sync_esp32s3_efuse();
+        else if (address == 0x600071d4u && (value & 1u)) sync_esp32s3_efuse();
         return true;
     }
+
+    /* Flash encryption engine, AES_XTS_* (0x600cc000 .. 0x600cc0ff). */
+    if (address >= 0x600cc000u && address < 0x600cc100u)
+        return s3_crypt_.write(address - 0x600cc000u, value);
 
     /* Hardware RNG / WDEV_RND block (0x60035000 .. 0x600350fc). */
     if (address >= 0x60035000u && address < 0x60035100u) {
@@ -1029,6 +1285,8 @@ bool EspMachine::esp32s3_mmio_write(u32 address, u32 value)
         const u32 off = address - 0x60038000u;
         if (off == 0x00u) {
             usb_tx_ += (char)(value & 0xffu);
+            usb_console_ = true;
+            console_ += (char)(value & 0xffu);
             registers_[0x60038008u] = stored(registers_, 0x60038008u, 8u) | 8u;
         } else if (off == 0x04u) {
             if (value & 1u) registers_[0x60038008u] = stored(registers_, 0x60038008u, 8u) | 8u;
@@ -1037,6 +1295,8 @@ bool EspMachine::esp32s3_mmio_write(u32 address, u32 value)
         } else if (off == 0x10u) {
             registers_[address] = value & 0xfffu;
         } else if (off == 0x14u) {
+            /* The attached host sends a start-of-frame packet every 1 ms. */
+            if (value & 2u) registers_[S3_USB_SOF_CLEARED] = u32(elapsed_us() / 1000u);
             registers_[0x60038008u] = stored(registers_, 0x60038008u, 8u) & ~(value & 0xfffu);
             if (!usb_rx_.empty()) registers_[0x60038008u] |= 4u;
         } else {
@@ -1046,35 +1306,9 @@ bool EspMachine::esp32s3_mmio_write(u32 address, u32 value)
         return true;
     }
 
-    /* SHA Engine (0x6003b000 .. 0x6003b0fc). */
-    if (address >= 0x6003b000u && address < 0x6003b100u) {
-        const u32 off = address - 0x6003b000u;
-        if (off == 0x10u || off == 0x14u) {
-            if (!(value & 1u)) return true;
-            const unsigned mode = stored(registers_, 0x6003b000u, 0) & 7u;
-            if (mode > 2u) return fault("unsupported ESP32-S3 SHA mode", address);
-            static const u32 iv[3][8] = {
-                {0x67452301u, 0xefcdab89u, 0x98badcfeu, 0x10325476u, 0xc3d2e1f0u, 0, 0, 0},
-                {0xc1059ed8u, 0x367cd507u, 0x3070dd17u, 0xf70e5939u, 0xffc00b31u, 0x68581511u, 0x64f98fa7u, 0xbefa4fa4u},
-                {0x6a09e667u, 0xbb67ae85u, 0x3c6ef372u, 0xa54ff53au, 0x510e527fu, 0x9b05688cu, 0x1f83d9abu, 0x5be0cd19u}
-            };
-            const unsigned words = mode == 0u ? 5u : 8u;
-            u32 state[8] = {0};
-            for (unsigned i = 0; i < words; ++i)
-                state[i] = off == 0x10u ? iv[mode][i] : bswap32_word(stored(registers_, 0x6003b040u + i * 4u));
-            u8 block[64];
-            for (unsigned i = 0; i < 16; ++i)
-                wr32le(block + i * 4, stored(registers_, 0x6003b080u + i * 4u));
-            if (mode == 0u) sha1_compress(state, block);
-            else sha256_compress(state, block);
-            for (unsigned i = 0; i < words; ++i)
-                registers_[0x6003b040u + i * 4u] = bswap32_word(state[i]);
-            return true;
-        }
-        if (off == 0x24u) return true;
-        registers_[address] = value;
-        return true;
-    }
+    /* Hardware Crypto Accelerators: AES (0x6003a000), SHA (0x6003b000), RSA/MPI (0x6003c000). */
+    if (esp32s3_crypto::handles(address))
+        return esp32s3_crypto::write(*this, registers_, s3_interrupts_, address, value, diagnostic_);
 
     /* RMT Remote Control Transceiver (0x60016000 .. 0x60016dfc, IRQ source 40). */
     if (address >= 0x60016000u && address < 0x60016e00u) {
@@ -1141,7 +1375,33 @@ bool EspMachine::esp32s3_mmio_write(u32 address, u32 value)
 
     /* SYSCON / APB_CTRL (0x60026000 .. 0x600263fc). */
     if (address >= 0x60026000u && address < 0x60026400u) {
+        const u32 prev = stored(registers_, address, 0);
         registers_[address] = value;
+        if (address == 0x6002600cu && prev != value)
+            registers_[0xffff3010u] = stored(registers_, 0xffff3010u) + 1u;
+        if (address == 0x60026018u) {
+            if (value & 4u) {
+                s3_wifi_tx_.reset();
+                for (u32 a = 0x60033cd0u; a <= 0x60033d08u; a += 4u) registers_.erase(a);
+                registers_.erase(0x60033084u);
+                registers_.erase(0x6003308cu);
+                registers_.erase(0x60033c34u);
+                registers_.erase(0x60033c3cu);
+                registers_.erase(0x60033ca0u);
+                registers_.erase(0x60033ca8u);
+                registers_.erase(0x60033cb0u);
+                s3_interrupts_.set_source(0u, false);
+            }
+            if ((prev ^ value) & 7u)
+                registers_[0xffff3010u] = stored(registers_, 0xffff3010u) + 1u;
+        }
+        return true;
+    }
+
+    /* TWAI (0x6002b000, IRQ 37). */
+    if (address >= 0x6002b000u && address < 0x6002b080u) {
+        s3_twai_.write(address & 0x7fu, value);
+        s3_interrupts_.set_source(37u, s3_twai_.interrupt());
         return true;
     }
 
@@ -1149,39 +1409,8 @@ bool EspMachine::esp32s3_mmio_write(u32 address, u32 value)
     if ((address >= 0x60013000u && address < 0x60013100u) ||
         (address >= 0x60027000u && address < 0x60027100u)) {
         const unsigned idx = address >= 0x60027000u ? 1u : 0u;
-        const u32 base = idx ? 0x60027000u : 0x60013000u;
-        const u32 off = address - base;
-        if (off == 0x04u) {
-            registers_[address] = value & ~0x0c20u;
-            if (value & (1u << 5)) { /* I2C_TRANS_START */
-                unsigned rx_cnt = (stored(registers_, base + 0x08u, 0x0000c000u) >> 8) & 0x3fu;
-                bool saw_end = false;
-                for (unsigned c = 0; c < 8; ++c) {
-                    const u32 cmd = stored(registers_, base + 0x58u + c * 4u, 0);
-                    const unsigned op = (cmd >> 11) & 7u;
-                    registers_[base + 0x58u + c * 4u] = cmd | 0x80000000u;
-                    if (op == 2u) rx_cnt += cmd & 0xffu;
-                    if (op == 4u) { saw_end = true; break; }
-                    if (op == 3u) break;
-                }
-                if (rx_cnt > 32u) rx_cnt = 32u;
-                registers_[base + 0x08u] = 0x0000c000u | (rx_cnt << 8);
-                registers_[base + 0x20u] = stored(registers_, base + 0x20u, 2u) | (saw_end ? 8u : 0x80u);
-            }
-        } else if (off == 0x08u || off == 0x2cu) {
-            return false;
-        } else if (off == 0x18u) {
-            if (value & (1u << 12)) registers_[base + 0x08u] = 0x0000c000u;
-            registers_[address] = value & ~0x3000u;
-        } else if (off == 0x20u || off == 0x28u) {
-            registers_[address] = value & 0x0003ffffu;
-        } else if (off == 0x24u) {
-            registers_[base + 0x20u] = stored(registers_, base + 0x20u, 2u) & ~(value & 0x0003ffffu);
-        } else {
-            registers_[address] = value;
-        }
-        s3_interrupts_.set_source(42u + idx,
-            (stored(registers_, base + 0x20u, 2u) & stored(registers_, base + 0x28u, 0)) != 0);
+        s3_i2c_[idx].write(address & 0xffu, esp32_apb_ticks(), value);
+        s3_interrupts_.set_source(42u + idx, s3_i2c_[idx].interrupt());
         return true;
     }
 
@@ -1206,9 +1435,11 @@ bool EspMachine::esp32s3_mmio_write(u32 address, u32 value)
                 registers_[address] = value & 0x001fffffu;
                 if (value & 0x00c00000u) {
                     const u32 desc = (value & 0xfffffu) ? (0x3fc00000u | (value & 0xfffffu)) : 0u;
-                    if (desc) registers_[cbase + 0x28u] = desc;
-                    registers_[cbase + 0x08u] |= 3u;
-                    s3_interrupts_.set_source(66u + ch, (stored(registers_, cbase + 0x08u) & stored(registers_, cbase + 0x10u)) != 0);
+                    if (!esp32s3_crypto::gdma_link_start(registers_, ch, true, desc)) {
+                        if (desc) registers_[cbase + 0x28u] = desc;
+                        registers_[cbase + 0x08u] |= 3u;
+                        s3_interrupts_.set_source(66u + ch, (stored(registers_, cbase + 0x08u) & stored(registers_, cbase + 0x10u)) != 0);
+                    }
                 }
                 return true;
             }
@@ -1226,17 +1457,19 @@ bool EspMachine::esp32s3_mmio_write(u32 address, u32 value)
                 registers_[address] = value & 0x000fffffu;
                 if (value & 0x00600000u) {
                     u32 desc = (value & 0xfffffu) ? (0x3fc00000u | (value & 0xfffffu)) : 0u;
-                    u32 eof_desc = desc;
-                    for (unsigned step = 0; step < 64 && desc; ++step) {
-                        u32 w0 = 0, next = 0;
-                        eof_desc = desc;
-                        if (!read(desc, 4, w0, false) || (w0 & 0x40000000u)) break;
-                        if (!read(desc + 8u, 4, next, false)) break;
-                        desc = next;
+                    if (!esp32s3_crypto::gdma_link_start(registers_, ch, false, desc)) {
+                        u32 eof_desc = desc;
+                        for (unsigned step = 0; step < 64 && desc; ++step) {
+                            u32 w0 = 0, next = 0;
+                            eof_desc = desc;
+                            if (!read(desc, 4, w0, false) || (w0 & 0x40000000u)) break;
+                            if (!read(desc + 8u, 4, next, false)) break;
+                            desc = next;
+                        }
+                        if (eof_desc) registers_[cbase + 0x88u] = eof_desc;
+                        registers_[cbase + 0x68u] |= 0x0bu;
+                        s3_interrupts_.set_source(71u + ch, (stored(registers_, cbase + 0x68u) & stored(registers_, cbase + 0x70u)) != 0);
                     }
-                    if (eof_desc) registers_[cbase + 0x88u] = eof_desc;
-                    registers_[cbase + 0x68u] |= 0x0bu;
-                    s3_interrupts_.set_source(71u + ch, (stored(registers_, cbase + 0x68u) & stored(registers_, cbase + 0x70u)) != 0);
                 }
                 return true;
             }
@@ -1288,9 +1521,84 @@ bool EspMachine::esp32s3_mmio_write(u32 address, u32 value)
             return true;
         }
         if (address == 0x6000e0c4u) {
-            if ((value & 0x200u) && !(stored(registers_, address, 0) & 0x200u))
+            const u32 prev = stored(registers_, address, 0);
+            if ((value & 0x200u) && !(prev & 0x200u))
                 registers_[0xff830000u + (value & 0xffu) * 4u] = stored(registers_, 0x6000e148u, 0);
+            if (value & 0x100u) {
+                const u32 freq_idx = (value >> 1) & 0x7fu;
+                registers_[0x6000e170u] = (stored(registers_, 0x6000e170u, 0) & ~(0x7fu << 17)) | (freq_idx << 17);
+                registers_[0xffff3010u] = stored(registers_, 0xffff3010u) + 1u;
+            } else if ((prev ^ value) & 0x00ff0000u) {
+                registers_[0xffff3010u] = stored(registers_, 0xffff3010u) + 1u;
+            }
             registers_[address] = value & ~0x100u;
+            return true;
+        }
+        if (address == 0x6000e150u || address == 0x6001c080u ||
+            address == 0x6001d000u || address == 0x60033400u) {
+            if (stored(registers_, address, 0) != value)
+                registers_[0xffff3010u] = stored(registers_, 0xffff3010u) + 1u;
+            registers_[address] = value;
+            return true;
+        }
+        /* WDEV Wi-Fi MAC DMA & interrupt control (0x60033000 .. 0x60034fff). */
+        if (address == 0x60033088u) {
+            registers_[address] = value;
+            if (value >= 0x3fc88000u && value < 0x3fd00000u) {
+                registers_[0x6003308cu] = value;
+                registers_[0xffff3010u] = stored(registers_, 0xffff3010u) + 1u;
+            }
+            return true;
+        }
+        if (address == 0x60033084u) {
+            registers_[address] = value & ~1u;
+            if ((value & 0x80000001u) == 0x80000001u && stored(registers_, 0x6003308cu) < 0x3fc88000u) {
+                u32 last = stored(registers_, 0x60033090u);
+                if (last && last < 0x3fc00000u) last = 0x3fc00000u | (last & 0xfffffu);
+                u32 next = 0;
+                if (last >= 0x3fc88000u && last < 0x3fd00000u && read(last + 8u, 4, next, false) &&
+                    next >= 0x3fc88000u && next < 0x3fd00000u)
+                    registers_[0x6003308cu] = next;
+            }
+            registers_[0xffff3010u] = stored(registers_, 0xffff3010u) + 1u;
+            return true;
+        }
+        if (address == 0x60033c34u) {
+            registers_[address] = value;
+            s3_interrupts_.set_source(0u, (stored(registers_, 0x60033c3cu) & value) != 0);
+            return true;
+        }
+        if (address == 0x60033c3cu) {
+            registers_[address] = value;
+            s3_interrupts_.set_source(0u, (value & stored(registers_, 0x60033c34u)) != 0);
+            return true;
+        }
+        if (address == 0x60033c40u) {
+            registers_[0x60033c3cu] = stored(registers_, 0x60033c3cu) & ~value;
+            registers_[address] = 0u;
+            s3_interrupts_.set_source(0u, (stored(registers_, 0x60033c3cu) & stored(registers_, 0x60033c34u)) != 0);
+            return true;
+        }
+        if (address == 0x60033ca0u) {
+            registers_[address] = (value & ~0x2000u) | (s3_wifi_tx_.pending() ? 0x2000u : 0u);
+            return true;
+        }
+        if (address == 0x60033ca4u) {
+            registers_[0x60033ca8u] = stored(registers_, 0x60033ca8u) & ~value;
+            registers_[address] = 0u;
+            return true;
+        }
+        if (address == 0x60033cacu) {
+            registers_[0x60033cb0u] = stored(registers_, 0x60033cb0u) & ~value;
+            registers_[address] = 0u;
+            return true;
+        }
+        if (address == 0x60033cb0u) return true; /* read-only TX completion bitmap */
+        if (address >= 0x60033cd0u && address <= 0x60033d08u && ((0x60033d08u - address) & 7u) == 0u) {
+            if (!s3_wifi_tx_.write(*this, registers_, address, value, wifi_air_if_ready(),
+                                   elapsed_us(), &diagnostic_))
+                return false;
+            s3_interrupts_.set_source(0u, (stored(registers_, 0x60033c3cu) & stored(registers_, 0x60033c34u)) != 0);
             return true;
         }
         /* RivieraWaves RWBLE v9 master clock, control & EMI mapper (0x60031000 .. 0x600313fc). */

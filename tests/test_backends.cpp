@@ -16,6 +16,8 @@ struct BackendWorker {
     explicit BackendWorker(EmulatorBackend *b) : backend(b) {}
     ~BackendWorker() { backend->stop(); thread.join(); }
     static void run(void *context) { ((BackendWorker *)context)->backend->run(); }
+    /* as an interactive front end runs it: a halted guest waits for host input */
+    static void run_waiting(void *context) { ((BackendWorker *)context)->backend->run(true); }
 };
 
 void instruction(Bytes &code, u32 word)
@@ -45,6 +47,26 @@ Bytes gpio_edge_image(bool esp32)
     instruction(code, 0x006322); // emit the observed status byte
     instruction(code, 0x007000); // WAITI 0
     return esp_test::image(esp32, code, 12);
+}
+
+/* Sends back every byte UART0 receives, forever. It polls the receive count and never
+ * waits, like a firmware that reads its console from a task loop. */
+Bytes uart_echo_image(bool esp32)
+{
+    const u32 uart = esp32 ? 0x3ff40000u : 0x60000000u;
+    Bytes code(8, '\0');
+    wr32le(&code[0], uart);        // FIFO
+    wr32le(&code[4], uart + 0x1c); // STATUS: bytes waiting, in its low byte
+    literal_load(code, 3, 0);
+    literal_load(code, 4, 4);
+    const u32 loop = (u32)code.size();
+    instruction(code, 0x002422); // L32I a2,a4,0
+    instruction(code, 0x742020); // EXTUI a2,a2,0,8
+    instruction(code, 0x000216 | (((loop - ((u32)code.size() + 4)) & 0xfff) << 12)); // BEQZ a2,loop
+    instruction(code, 0x002322); // L32I a2,a3,0: take the byte
+    instruction(code, 0x006322); // S32I a2,a3,0: and send it back
+    instruction(code, 0x000006 | (((loop - ((u32)code.size() + 4)) & 0x3ffff) << 6)); // J loop
+    return esp_test::image(esp32, code, 8);
 }
 
 Bytes clock_wait_image(bool esp32)
@@ -238,6 +260,87 @@ int backend_tests()
         const BackendStatus clock = backend->status();
         CHECK(!clock.faulted && clock.instructions == 12);
         CHECK(clock.elapsed_us_known && clock.elapsed_us == 1000000);
+        delete backend;
+
+        /* EMU_MAX_INSNS that is not a count fails the run instead of leaving it without
+         * a bound; 0 is the documented "no limit". */
+        path = make_temp_file("backend_limit_", ".bin");
+        CHECK(write_file(path, esp_test::uart_image(i == 1)));
+        backend = build_backend(path, options, 0, &error);
+        CHECK(backend != 0);
+        uart.clear(); backend->set_uart_sink(capture_uart, &uart);
+        const char *not_counts[] = {"abc", "-1", "12 34"};
+        for (unsigned bad = 0; bad < 3; ++bad) {
+            env_set("EMU_MAX_INSNS", not_counts[bad]);
+            backend->run();
+            env_set("EMU_MAX_INSNS", old_limit.empty() ? 0 : old_limit.c_str());
+            const BackendStatus refused = backend->status();
+            CHECK(refused.faulted && contains(refused.diagnostic, "EMU_MAX_INSNS"));
+            CHECK(refused.instructions == 0 && uart.empty());
+        }
+        env_set("EMU_MAX_INSNS", "0");
+        backend->run();
+        env_set("EMU_MAX_INSNS", old_limit.empty() ? 0 : old_limit.c_str());
+        CHECK(!backend->status().faulted && backend->status().instructions == 4 && uart == "A");
+        delete backend;
+
+        /* A guest halted for good (WAITI, nothing scheduled) retires no instructions. An
+         * interactive run keeps it available for input, and a limit must still end that
+         * run: the time it stays halted is spent against the limit as well. */
+        backend = build_backend(path, options, 0, &error);
+        remove_file(path);
+        CHECK(backend != 0);
+        uart.clear(); backend->set_uart_sink(capture_uart, &uart);
+        env_set("EMU_MAX_INSNS", "200000");
+        {
+            BackendWorker worker(backend);
+            CHECK(worker.thread.start(BackendWorker::run_waiting, &worker));
+            const bool ended = worker.thread.join(20000);
+            env_set("EMU_MAX_INSNS", old_limit.empty() ? 0 : old_limit.c_str());
+            CHECK(ended);
+        }
+        CHECK(!backend->status().faulted && backend->status().instructions == 4 && uart == "A");
+        delete backend;
+
+        /* Serial input longer than the 128-byte receive FIFO comes in at the line's pace,
+         * as from a real adapter, and none of it is lost. */
+        path = make_temp_file("backend_echo_", ".bin");
+        CHECK(write_file(path, uart_echo_image(i == 1)));
+        backend = build_backend(path, options, 0, &error);
+        remove_file(path);
+        CHECK(backend != 0);
+        uart.clear(); backend->set_uart_sink(capture_uart, &uart);
+        Bytes typed;
+        for (unsigned n = 0; n < 300; ++n) typed += (char)('0' + n % 75);
+        CHECK(backend->feed_uart(0, typed));
+        env_set("EMU_MAX_INSNS", "3000000"); /* 300 character times at 115200 baud, and to spare */
+        backend->run();
+        env_set("EMU_MAX_INSNS", old_limit.empty() ? 0 : old_limit.c_str());
+        CHECK(!backend->status().faulted && backend->status().instructions == 3000000);
+        CHECK(uart.size() == typed.size() && uart == typed);
+        delete backend;
+
+        /* --flash-save takes its path as UTF-8 on every host (here "zażółć" in the name),
+         * and a flash that could not be written fails the run instead of passing for saved. */
+        path = make_temp_file("backend_save_", ".bin");
+        CHECK(write_file(path, esp_test::uart_image(i == 1)));
+        const std::string saved = path + ".za\xc5\xbc\xc3\xb3\xc5\x82\xc4\x87.flash";
+        options.flash_save_path = saved;
+        backend = build_backend(path, options, 0, &error);
+        CHECK(backend != 0);
+        backend->run();
+        CHECK(!backend->status().faulted);
+        delete backend;
+        Bytes flash;
+        CHECK(file_exists(saved) && read_file(saved, flash) && !flash.empty());
+        remove_file(saved);
+        options.flash_save_path = path_join(path_join(temp_dir(), "backend_no_such_directory"), "flash.bin");
+        backend = build_backend(path, options, 0, &error);
+        options.flash_save_path.clear();
+        remove_file(path);
+        CHECK(backend != 0);
+        backend->run();
+        CHECK(backend->status().faulted && contains(backend->status().diagnostic, "--flash-save"));
         delete backend;
     }
 #undef CHECK

@@ -34,14 +34,16 @@ bool select_key(const Registers &r,Chip chip,unsigned iface,const Bytes &frame,
                 const Header &header,bool transmitting,Key &key,std::string *error,Failure *failure=0)
 {
     if(iface>1)return reject(error,failure,UNSUPPORTED,"unsupported Wi-Fi crypto interface");
-    const u32 control=reg(r,(chip==ESP32?0x3ff73800u:0x3ff20800u)+4*iface);
+    const u32 ctrl_base=chip==ESP32S3?0x60033800u:(chip==ESP32?0x3ff73800u:0x3ff20800u);
+    const u32 mask_reg=chip==ESP32S3?0x60033814u:(chip==ESP32?0x3ff73814u:0x3ff2080cu);
+    const u32 control=reg(r,ctrl_base+4*iface);
     /* Both official HALs enable with 0x10103/0x10303 and disable with
      * 0x30000. NONOS3.0.5 enables with0x30303. */
     if((control&3)!=3)return reject(error,failure,DISABLED,"Wi-Fi crypto engine is disabled");
     if(header.management)return reject(error,failure,UNSUPPORTED,"ESP Wi-Fi protected management DMA is unsupported");
     const bool group=(u8(frame[4])&1)!=0;
     const Bytes peer=frame.substr(transmitting?4:10,6);
-    const u32 mask=reg(r,chip==ESP32?0x3ff73814u:0x3ff2080cu)&0x1ffffffu;
+    const u32 mask=reg(r,mask_reg)&0x1ffffffu;
     for(unsigned index=0;index<25;++index) {
         if(!(mask&(1u<<index)))continue;
         Key candidate;read_key(r,chip,index,candidate);
@@ -60,14 +62,15 @@ bool select_key(const Registers &r,Chip chip,unsigned iface,const Bytes &frame,
 bool read_key(const Registers &r,Chip chip,unsigned index,Key &key)
 {
     key=Key();if(index>=25)return false;
-    const u32 base=(chip==ESP32?0x3ff74400u:0x3ff21400u)+40*index;
+    const u32 base=(chip==ESP32S3?0x60034400u:(chip==ESP32?0x3ff74400u:0x3ff21400u))+40*index;
+    const u32 mask_reg=chip==ESP32S3?0x60033814u:(chip==ESP32?0x3ff73814u:0x3ff2080cu);
     const u32 high=reg(r,base+4);
     /* IDF hal_crypto_set_key_entry and ESP8266 RTOS wDev_Insert_KeyEntry:
      * MAC[0..5], cipher[20:18], match[23:21], interface[25:24], keyID[31:30],
      * then 32 key bytes. The two chips keep validity in different words. */
-    key.valid=(reg(r,chip==ESP32?0x3ff73814u:0x3ff2080cu)&(1u<<index))!=0;
+    key.valid=(reg(r,mask_reg)&(1u<<index))!=0;
     key.cipher=(high>>18)&7;key.match=(high>>21)&7;
-    key.interface_id=(high>>24)&(chip==ESP32?3:1);key.key_id=high>>30;
+    key.interface_id=(high>>24)&((chip==ESP32 || chip==ESP32S3)?3:1);key.key_id=high>>30;
     key.address=bytes(r,base,6);key.temporal=bytes(r,base+8,16);
     /* ESP32 esp_wifi_set_ap_key_internal and NONOS wpa_auth_set_key swap
      * authenticator Michael keys before writing RAM: TK16,RX MIC8,TX MIC8. */
@@ -81,8 +84,8 @@ bool transmit_interface(const Registers &r,Chip chip,const Bytes &frame,unsigned
     if(frame.size()<16)return false;
     const Bytes transmitter=frame.substr(10,6);
     for(unsigned i=0;i<2;++i) {
-        const u32 address=(chip==ESP32?0x3ff73000u:0x3ff20c48u)+8*i;
-        const u32 mask=(chip==ESP32?0x3ff73020u:0x3ff20c58u)+8*i;
+        const u32 address=(chip==ESP32S3?0x60033040u:(chip==ESP32?0x3ff73000u:0x3ff20c48u))+8*i;
+        const u32 mask=(chip==ESP32S3?0x60033060u:(chip==ESP32?0x3ff73020u:0x3ff20c58u))+8*i;
         if((reg(r,mask+4)&0x10000u) && bytes(r,address,6)==transmitter) {iface=i;return true;}
     }
     return false;

@@ -325,7 +325,7 @@ unsigned EspMachine::apb_frequency() const {
 }
 
 u64 EspMachine::esp32_apb_ticks() const {
-    const u64 cycles=cpu_instructions()-clock_origin_instructions_+clock_skipped_cycles_;
+    const u64 cycles=elapsed_cycles();
     const unsigned apb_mhz=apb_frequency();
     u64 ticks;
     // Normal 80/160/240 MHz modes have exact integer CPU/APB ratios.
@@ -386,7 +386,7 @@ bool EspMachine::cycles_to_esp32_interrupt(u64 &cycles) const {
             cycles=candidate;found=true;
         }
         if(us_delta!=~u64(0) && us_delta<=~u64(0)/cpu_mhz_) {
-            const u64 phase=(cpu_instructions()-clock_origin_instructions_+clock_skipped_cycles_)%cpu_mhz_;
+            const u64 phase=(elapsed_cycles())%cpu_mhz_;
             candidate=us_delta*cpu_mhz_;candidate=candidate>phase?candidate-phase:1;
             if(!found || candidate<cycles) {cycles=candidate;found=true;}
         }
@@ -400,7 +400,7 @@ bool EspMachine::cycles_to_esp32_interrupt(u64 &cycles) const {
         if(gpio_pwm_next_us_!=~u64(0)) {
             const u64 now=elapsed_us(),delta=gpio_pwm_next_us_>now?gpio_pwm_next_us_-now:0;
             if(delta<=~u64(0)/cpu_mhz_) {
-                const u64 phase=(cpu_instructions()-clock_origin_instructions_+clock_skipped_cycles_)%cpu_mhz_;
+                const u64 phase=(elapsed_cycles())%cpu_mhz_;
                 candidate=delta*cpu_mhz_;candidate=candidate>phase?candidate-phase:1;
                 if(!found || candidate<cycles) {cycles=candidate;found=true;}
             }
@@ -413,8 +413,8 @@ bool EspMachine::cycles_for_apb_ticks(u64 ticks,u64 &cycles) const {
     const unsigned apb_mhz=apb_frequency();
     if(ticks/apb_mhz>~u64(0)/cpu_mhz_) return false;
     cycles=(ticks/apb_mhz)*cpu_mhz_;
-    const u64 elapsed_cycles=cpu_instructions()-clock_origin_instructions_+clock_skipped_cycles_;
-    const u64 phase=((elapsed_cycles%cpu_mhz_)*apb_mhz)%cpu_mhz_;
+    const u64 now_cycles=elapsed_cycles();
+    const u64 phase=((now_cycles%cpu_mhz_)*apb_mhz)%cpu_mhz_;
     const u64 remainder=(ticks%apb_mhz)*cpu_mhz_;
     if(remainder>=phase) {
         const u64 extra=(remainder-phase+apb_mhz-1)/apb_mhz;

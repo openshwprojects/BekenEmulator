@@ -366,6 +366,7 @@ bool EspMachine::load_rom(const std::vector<RomSegment> &input_segments, std::st
     for(size_t j=regions_.size();j>0;--j)
         if(replaced[j-1])regions_.erase(regions_.begin()+j-1);
     regions_.insert(regions_.end(), mapped.begin(), mapped.end());
+    region_hint_ = ~size_t(0);
     for (size_t i = 0; i < segments.size(); ++i) {
         const RomSegment &s = segments[i];
         if (!s.initialize_ram) continue;

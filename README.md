@@ -9,13 +9,13 @@ A standalone C++ (`gnu++98`) Beken SoC (BK7231T, BK7231N, BK7231M, BK7231U, BK72
 Chip hardware and CPU interpreters are organized separately:
 
 - `src/beken/`: Beken SoCs, peripherals, flash cipher and backend.
-- `src/esp8266/` and `src/esp32/`: chip-specific registers and peripherals.
+- `src/esp8266/`, `src/esp32/` and `src/esp32s3/`: chip-specific registers and peripherals.
 - `src/esp/`: shared Espressif machine, backend, image loader and device helpers.
 - `src/arch/arm/` and `src/arch/xtensa/`: CPU instruction interpreters.
 - `src/`: shared frontend interfaces, utilities, protocols and network services.
 
 Tests follow the same grouping under `tests/beken/`, `tests/esp8266/`,
-`tests/esp32/`, `tests/esp/` and `tests/arch/xtensa/`. Shared test runners and
+`tests/esp32/`, `tests/esp32s3/`, `tests/esp/` and `tests/arch/xtensa/`. Shared test runners and
 backend tests remain in `tests/`. Module paths below omit `.cpp` / `.h` suffixes.
 
 | Layer | Files | Description |
@@ -101,12 +101,17 @@ mask-ROM instructions from an Espressif ROM ELF or an ESP8266 64 KiB raw ROM
 binary. The flash dump does not contain
 that silicon ROM. `EMU_MAX_INSNS` limits a diagnostic run, and `--trace-pc` reports
 execution of specified addresses. ESP8266 uses Xtensa LX106; `ESP32` means the
-original Xtensa LX6 chip. S2/S3 and RISC-V family images are rejected by chip ID.
+original Xtensa LX6 chip. `--chip ESP32-S3` (or `ESP32S3`) selects the experimental
+Xtensa LX7 backend. S2 and RISC-V family images are rejected by chip ID.
 `--xtal-mhz` selects the board crystal: 24/26/40 MHz for ESP8266 (default 26),
 or 26/40 MHz for ESP32 (default 40). This drives clock calibration and timing.
-`--psram-mb` adds 2, 4 or 8 MiB of external SPI PSRAM to an ESP32 board; it is
-absent by default. The NSPanel test fixture requires external PSRAM. Its SPI ID,
-configuration and memory accesses are handled by the peripheral model.
+`--psram-mb` adds 2, 4 or 8 MiB of external SPI PSRAM to an ESP32 or ESP32-S3
+board; it is absent by default. The NSPanel test fixture requires external PSRAM.
+Its SPI ID, configuration and memory accesses are handled by the peripheral model.
+On the S3 the same memory answers both the quad command set and the octal (OPI DTR)
+one of AP Memory parts on SPI1 CS1: 16-bit commands, mode registers MR0..MR8
+(vendor 0x0D, density from the size) and sync reads/writes, which is what ESP-IDF's
+octal PSRAM driver uses to detect, test and tune it.
 
 For recognized classic ESP32 ROM layouts, the loader derives the APP CPU's
 private ROM pointers from the supplied PRO ELF. Both CPUs then execute their
@@ -135,6 +140,88 @@ published-vector and DMA tests, including authentication failures and replay
 rejection. ESP32 Bluetooth connection handling and several peripheral
 controls remain incomplete. ESP8266 has no Bluetooth radio.
 ESP snapshots are not implemented yet.
+
+ESP32-S3 emulation is incomplete: memory mapping, dual-core startup, interrupts,
+UART, legacy Wi-Fi DMA and crypto models are present, but several peripherals
+remain simplified and S3 vector instructions are not implemented. The
+[ESP32-S3 PlatformIO sample](samples/esp32s3/README.md) boots with the external
+silicon ROM executing natively, joins a virtual WPA2 AP, obtains DHCP and completes
+a real HTTPS GET through the transparent TCP proxy. Its stock guest TLS client
+received HTTP 200 and the full response body. The sample documents the verified
+configuration and host-time limitations; this does not establish full SDK support.
+The companion [AP web control demo](samples/esp32s3/AP_README.md) runs a WPA2
+access point and serves a page through `--net-forward`; its guest HTTP handlers
+control a GPIO output and a counter.
+
+ESP-IDF 5.3 / Arduino-ESP32 3.x applications with octal PSRAM, the USB Serial/JTAG
+console, I2C, TWAI and NimBLE run on the S3 backend too:
+
+- **Console.** The USB Serial/JTAG port behaves as attached to a host (a start-of-frame
+  interrupt every millisecond), so `ARDUINO_USB_CDC_ON_BOOT` output and the IDF
+  secondary console are delivered. The console shows UART0 until the USB port first
+  prints, then the USB stream, which carries the same log.
+- **I2C.** The S3 command list (RSTART, WRITE, READ, STOP, END with the S3 op codes)
+  runs on TRANS_START. Without an attached bus nothing acknowledges, so an address
+  probe ends in NACK as on an empty board.
+- **TWAI.** SJA1000-style registers with one quiet node on the bus that acknowledges
+  every frame (transmit interrupt, no error counting) and sends nothing; a
+  self-reception request loops the frame back.
+- **`--uart-tcp PORT:TCP`** connects UART 0/1/2 or the USB Serial/JTAG port (`usb`)
+  to a listener on 127.0.0.1. What the client sends arrives one character time apart
+  at the UART's configured baud rate and frame format; what the UART transmits goes
+  to the client. Two emulators can be joined this way, e.g. an RS-485 master and slave.
+- **`--wifi-ap SSID:PASSPHRASE`** adds an access point beside `--wifi-peer`, with its
+  own network (192.168.2.0/24 for the first). A device can then run its own AP for a
+  `--wifi-peer sta` client and join this one as a station at the same time.
+- **`--elf FILE`** loads the firmware's symbols. If the image contains the ESP-IDF
+  Bluetooth controller API (`esp_bt_controller_*`, `esp_vhci_host_*`), an HCI LE
+  controller model replaces the controller library: the host stack (NimBLE or
+  Bluedroid) and the VHCI glue run natively and exchange real HCI packets with the
+  model. Controller-to-host packets are delivered by calling the host's
+  `notify_host_recv` from the start of the FreeRTOS tick hook on core 0, one per
+  tick, from a 1 KiB buffer at 0x5FF00000 that only the emulator has.
+- **`--ble-central TCP`** (with `--elf`) is the far end of that link: a virtual
+  central on 127.0.0.1, one client, newline-separated JSON. It reports the device's
+  advertising (`{"ev":"adv",...}` with advertising and scan-response data), accepts
+  `{"op":"connect"}`, `{"op":"disconnect"}` and `{"op":"l2cap","cid":4,"data":"HEX"}`,
+  and reports `connected`, `l2cap` and `disconnected`. The client implements ATT,
+  L2CAP signalling and SMP itself. There is no radio timing and no LE encryption.
+- **`--insn-cycles N`** charges N guest clock cycles per executed instruction (1 to
+  256, default 1), like QEMU's icount. Firmware whose main loop never sleeps spins
+  at full speed; a larger N reaches its timed events after fewer emulated
+  instructions, while computation takes N times longer in guest time.
+- **`--realtime`** keeps guest time from running ahead of host time, so peers on
+  `--uart-tcp`, `--ble-central` or the network see the firmware's timeouts at their
+  real length.
+
+- **eFuse, flash encryption and Secure Boot.** The S3 eFuse controller is modelled
+  (BLOCK0..10, program and read commands, RD_DIS / WR_DIS, key purposes), together with
+  the XTS-AES manual encryption engine (`AES_XTS_*`) and transparent decryption of cache
+  reads while `SPI_BOOT_CRYPT_CNT` enables flash encryption. XTS-AES-128/256 follows
+  `espsecure.py encrypt_flash_data --aes_xts`; key blocks hold key files byte-reversed, as
+  `espefuse.py burn_key` writes them. A signed ESP-IDF image with Secure Boot V2 and
+  flash encryption runs its real first-boot provisioning: the bootloader burns the key
+  digest and the XTS key, encrypts the flash in place and resets, and the mask ROM then
+  verifies the bootloader's RSA-PSS signature through the SHA and RSA accelerators.
+  Reed-Solomon check values are accepted without checking.
+- **`--efuse FILE`** keeps the chip's eFuses across runs (loaded when FILE exists, saved
+  at exit, including after Ctrl+C or, on Windows, Ctrl+Break), and **`--flash-save FILE`**
+  writes the flash at exit, so a second run is a power cycle of the same chip.
+- **`--rom-boot`** (with `--rom`) powers the S3 on at the mask ROM's reset vector instead
+  of loading the bootloader directly. The ROM reads the bootloader from flash itself, so an
+  encrypted flash saved by `--flash-save` boots with the eFuses from `--efuse`: the ROM
+  decrypts the bootloader and checks its signature, as on a provisioned chip.
+- **SPI flash commands** take their address the way the flash chip latches it: the
+  address phase (`USR_ADDR_BITLEN`) followed by the data phase when the address phase is
+  shorter. ESP-IDF's S3 driver erases sectors that way (16 address bits plus one data byte).
+- **`--pc-profile N`** samples the program counter every N instructions and prints the
+  hottest functions at exit (by name with `--elf`; mask ROM functions from the `--rom`
+  ELF). A sample counts for a function only within the size its ELF symbol gives; one
+  outside every function shows as its 64-byte block, e.g. `0x40374080`.
+
+Peripheral bookkeeping (timers, watchdogs, UART timeouts, TSF, Wi-Fi DMA) is evaluated
+when its next deadline is due or a peripheral register is accessed, instead of before
+every instruction; console output and execution are unchanged by this.
 
 `--adc GPIO34:550mV` supplies an ESP32 analog input. `ADC1_CH0` through
 `ADC1_CH7` and `ADC2_CH0` through `ADC2_CH9` select explicit channels; plain

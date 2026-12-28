@@ -397,13 +397,15 @@ static void bs_vec(Bytes &b, const std::vector<u32> &v)
     for (size_t i = 0; i < v.size(); i++)
         bs_u32(b, v[i]);
 }
-static u32 bg_u32(const Bytes &b, size_t &p) { u32 v = g32le(b, p); p += 4; return v; }
-static u64 bg_u64(const Bytes &b, size_t &p) { u64 v = g64le(b, p); p += 8; return v; }
-static bool bg_b(const Bytes &b, size_t &p) { return b[p++] != 0; }
+/* The bounded readers of common.h: on a snapshot cut short or damaged they return zeros
+ * and leave `p` at SNAP_BAD for the caller to see. */
+static u32 bg_u32(const Bytes &b, size_t &p) { return snap_u32(b, p); }
+static u64 bg_u64(const Bytes &b, size_t &p) { return snap_u64(b, p); }
+static bool bg_b(const Bytes &b, size_t &p) { return snap_u8(b, p) != 0; }
 static void bg_map(const Bytes &b, size_t &p, std::map<u32, u32> &m)
 {
     m.clear();
-    u32 n = bg_u32(b, p);
+    u32 n = snap_count(b, p, 8);
     for (u32 i = 0; i < n; i++) {
         u32 k = bg_u32(b, p);
         m[k] = bg_u32(b, p);
@@ -412,7 +414,7 @@ static void bg_map(const Bytes &b, size_t &p, std::map<u32, u32> &m)
 static void bg_vec(const Bytes &b, size_t &p, std::vector<u32> &v)
 {
     v.clear();
-    u32 n = bg_u32(b, p);
+    u32 n = snap_count(b, p, 4);
     for (u32 i = 0; i < n; i++)
         v.push_back(bg_u32(b, p));
 }
@@ -439,11 +441,10 @@ void BleCore::serialize(Bytes &b) const
 
 BleCore *BleCore::deserialize(const Bytes &b, size_t &p)
 {
-    u32 n = bg_u32(b, p);
-    std::string lay = b.substr(p, n);
-    p += n;
+    std::string lay = snap_bytes(b, p);
     u32 base = bg_u32(b, p);
     BleCore *c = new BleCore(base, 1, lay);
+    const size_t targets = c->clkntgt_.size(); /* what this layout has */
     c->window = bg_u32(b, p);
     c->slotclk_ = bg_u32(b, p); c->finetimecnt_ = bg_u32(b, p); c->version_ = bg_u32(b, p);
     c->em_fixed_valid_ = bg_b(b, p); c->em_fixed_ = bg_u32(b, p);
@@ -457,6 +458,12 @@ BleCore *BleCore::deserialize(const Bytes &b, size_t &p)
     c->last_clkn_slot_valid_ = bg_b(b, p); c->last_clkn_slot_ = bg_u32(b, p);
     c->sleeping_ = bg_b(b, p); c->wake_at_ = bg_u64(b, p); c->slept_from_ = bg_u64(b, p);
     bg_map(b, p, c->fired_tgt_);
+    /* What the model relies on and its constructor guarantees: the two target tables are
+     * walked together, and the three periods are divisors. A core that breaks either was
+     * not written by serialize(), so it is refused like one cut short. */
+    if (c->clkntgt_.size() != targets || c->hmicrosectgt_.size() != targets || !c->max_sleep_insns_
+        || !c->insns_per_slot_ || !c->insns_per_lp_cycle_)
+        p = SNAP_BAD;
     return c;
 }
 

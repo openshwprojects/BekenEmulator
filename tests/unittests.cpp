@@ -76,6 +76,8 @@ int wpa2_ccmp_tests();
 int wpa2_tkip_tests();
 int esp_rf_math_tests();
 int esp32s3_tests();
+int esp32s3_tsf_tests();
+int esp32s3_mmu_tests();
 
 /* tuya_config_dump_tests takes the repo root; "" = locate firmwares/ itself. */
 static int tuya_config_dump_tests_default() { return tuya_config::tuya_config_dump_tests(); }
@@ -140,6 +142,8 @@ int main(int argc, char **argv)
         {"esp32_ble_machine", esp32_ble_machine_tests},
         {"esp_rf_math", esp_rf_math_tests},
         {"esp32s3", esp32s3_tests},
+        {"esp32s3_tsf", esp32s3_tsf_tests},
+        {"esp32s3_mmu", esp32s3_mmu_tests},
         {"rom_image", rom_image_tests},
         {"gpio", gpio_selftests},
         {"periph", periph::periph_selftests},

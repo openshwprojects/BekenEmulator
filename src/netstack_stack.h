@@ -137,6 +137,9 @@ bool NetStack::local(const Bytes &ipaddr) {
 void NetStack::ipv4_in(const Bytes &p, const Bytes &src_mac) {
     if (p.size() < 20 || ((u8)p[0] >> 4) != 4) return;
     int ihl = ((u8)p[0] & 0xF) * 4;
+    /* The header length is the guest's to claim: one shorter than the fixed header, or
+     * reaching past the packet, is a malformed packet, dropped as any stack drops it. */
+    if (ihl < 20 || ihl > (int)p.size()) return;
     int total = rdbe16(p, 2);
     int proto = (u8)p[9];
     Bytes src = p.substr(12, 4), dst = p.substr(16, 4);
@@ -380,6 +383,7 @@ void NetStack::tcp_in(const Bytes &src, const Bytes &dst, const Bytes &p) {
     int sport = rdbe16(p, 0), dport = rdbe16(p, 2);
     u32 seq = rdbe32(p, 4), ack = rdbe32(p, 8);
     int doff = ((u8)p[12] >> 4) * 4;
+    if (doff < 20 || doff > (int)p.size()) return;   /* a data offset outside the segment: malformed, dropped */
     u8 flags = (u8)p[13] & 0x3F;
     int window = rdbe16(p, 14);
     Bytes payload = p.substr(doff);

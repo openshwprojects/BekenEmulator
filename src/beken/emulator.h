@@ -460,6 +460,8 @@ private:
     void reset_peripheral_models();
     void watchdog_reset();
     void snapshot_check_uart(const Bytes &data);
+    /* Throws std::runtime_error with Python's OSError text when `path` cannot be written;
+     * during a run that is caught by run() and ends it, as the exception does in Python. */
     void save_snapshot(const std::string &path);
     void restore_legacy_gpio_state();
     /* deep sleep */

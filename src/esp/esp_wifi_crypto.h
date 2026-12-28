@@ -9,7 +9,7 @@
  * No host-side association or synthetic decryption status is used. */
 namespace esp_wifi_crypto {
 typedef std::map<u32,u32> Registers;
-enum Chip { ESP32, ESP8266 };
+enum Chip { ESP32, ESP32S3, ESP8266 };
 enum Failure { NONE, DISABLED, NO_KEY, AUTHENTICATION, BAD_ICV, BAD_MIC,
                INVALID_HEADER, UNSUPPORTED };
 struct Key {
