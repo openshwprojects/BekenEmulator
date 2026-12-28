@@ -1,4 +1,3 @@
-#include <cstdio>
 #include "esp8266/esp8266_wifi_dma.h"
 #include "esp8266/esp8266_wdev.h"
 #include "esp/esp_state.h"
