@@ -871,7 +871,8 @@ void BekenEmulator::mmio_write_regs(u32 address, int size, u32 value)
         if (chip->is_saradc_v1() || chip->is_saradc_v2()) {
             if (value & (1u << 2)) {
                 if (state.saradc_pending == 0) {
-                    int ch_mask = chip->is_saradc_v2() ? 0xF : 0x7;
+                    /* BK7231N retains the v1 layout but uses bits 6:3 for the channel. */
+                    int ch_mask = (chip->is_saradc_v2() || chip_variant == "BK7231N") ? 0xF : 0x7;
                     int ch = (int)((value >> 3) & ch_mask);
                     state.saradc_channel = ch;
                     state.saradc_conversions++;
