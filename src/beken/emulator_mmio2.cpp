@@ -905,8 +905,9 @@ void BekenEmulator::mmio_write_regs(u32 address, int size, u32 value)
                 ScopedLock lk(adc_lock_);
                 custom_ch = adc_inputs.count(ch) != 0;
             }
-            /* BK7238 temperature sampling must complete even without an ADC override. */
-            if (ch < 7 || (ch == 7 && chip_variant == "BK7238") || custom_ch) {
+            /* Channel 7 is TEMP on BK7238 and P13 on BK7252N (TEMP on 9).
+             * Leave TSSI (8) and unknown channels override-only. */
+            if (ch <= 7 || (is_bk7252n && ch == 9) || custom_ch) {
                 if (state.saradc_pending == 0)
                     state.saradc_pending = 32;
             }
