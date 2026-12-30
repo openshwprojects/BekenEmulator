@@ -905,7 +905,8 @@ void BekenEmulator::mmio_write_regs(u32 address, int size, u32 value)
                 ScopedLock lk(adc_lock_);
                 custom_ch = adc_inputs.count(ch) != 0;
             }
-            if (ch < 7 || custom_ch) {
+            /* BK7238 temperature sampling must complete even without an ADC override. */
+            if (ch < 7 || (ch == 7 && chip_variant == "BK7238") || custom_ch) {
                 if (state.saradc_pending == 0)
                     state.saradc_pending = 32;
             }

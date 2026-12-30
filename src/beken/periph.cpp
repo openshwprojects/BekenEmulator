@@ -242,7 +242,7 @@ std::map<int, int> adc_channel_pins(const std::string &chip)
     std::map<int, int> m;
     std::string c = upper(pyc::py_strip(chip));
     if (c == "BK7238") {
-        m[1] = 20; m[2] = 22; m[3] = 23; m[4] = 26; m[5] = 24; m[6] = 28;
+        m[1] = 26; m[2] = 24; m[3] = 20; m[4] = 28; m[5] = 1; m[6] = 10;
     } else if (c == "BK7252N") {
         m[1] = 26; m[2] = 24; m[3] = 20; m[4] = 28; m[5] = 1; m[6] = 10; m[7] = 13;
     } else {
@@ -320,7 +320,7 @@ bool parse_adc_channel(const std::string &target, const std::string &chip, int &
         for (std::map<int, int>::const_iterator it = ch_pins.begin(); it != ch_pins.end(); ++it)
             if (it->second == pin)
                 found_ch = it->first;
-        if (found_ch < 0)
+        if (found_ch < 0 && upper(pyc::py_strip(chip)) != "BK7238")
             found_ch = adc_fallback_pin_to_channel(pin);
         if (found_ch < 0) {
             if (err) *err = strf("GPIO P%d is not an ADC input pad", pin);
@@ -1230,7 +1230,15 @@ int periph_selftests()
         PER_CHECK(parse_adc_channel("3", "", ch) && ch == 3, "parse_adc_channel('3')");
         PER_CHECK(parse_adc_channel("ch5", "", ch) && ch == 5, "parse_adc_channel('ch5')");
         PER_CHECK(parse_adc_channel("P26", "BK7231T", ch) && ch == 1, "parse_adc_channel('P26', BK7231T)");
-        PER_CHECK(parse_adc_channel("P26", "BK7238", ch) && ch == 4, "parse_adc_channel('P26', BK7238)");
+        const int pins_38[] = {26, 24, 20, 28, 1, 10};
+        for (int i = 0; i < 6; ++i) {
+            PER_CHECK(parse_adc_channel(strf("P%d", pins_38[i]), "BK7238", ch) && ch == i + 1,
+                      "BK7238 ADC pin mapping");
+            PER_CHECK(adc_channel_label(i + 1, "BK7238") == strf("ch%d(P%d)", i + 1, pins_38[i]),
+                      "BK7238 ADC channel label");
+        }
+        PER_CHECK(!parse_adc_channel("GPIO23", "BK7238", ch), "BK7238 rejects P23 alias");
+        PER_CHECK(!parse_adc_channel("P13", "BK7238", ch), "BK7238 temperature is internal");
         PER_CHECK(parse_adc_spec("3:512", "", ch, val) && ch == 3 && val == 512, "parse_adc_spec('3:512')");
         PER_CHECK(parse_adc_spec("P23:1.65V", "BK7231T", ch, val) && ch == 3 && val == 512,
                   "parse_adc_spec('P23:1.65V')");
@@ -1288,6 +1296,20 @@ int periph_selftests()
         BekenEmulator emu_38(Bytes(0x1000, (char)0xFF), Bytes(), Bytes(64, '\0'),
                              opts_38, cid_38, 0, find_chip("BK7238"));
         emu_38.setup();
+        /* Background temperature conversion must release the ADC for GPIO reads. */
+        emu_38.mmio_write(0x00802C08, 4, 7);
+        emu_38.mmio_write(0x00802C0C, 4, 0x00004008);
+        emu_38.mmio_read(0x00802C0C, 4);
+        PER_CHECK(!(emu_38.memory().phys_read(0x00802C0C, 4) & (1u << 30)), "BK7238 TEMP FIFO ready");
+        emu_38.mmio_read(0x00802C10, 4);
+        PER_CHECK(emu_38.memory().phys_read(0x00802C10, 4) == DEFAULT_ADC_RAW, "BK7238 default TEMP");
+        emu_38.mmio_write(0x00802C0C, 4, 0);
+        PER_CHECK(emu_38.state.saradc_pending == 0, "BK7238 TEMP stop clears pending samples");
+        emu_38.set_adc_input(7, 264);
+        emu_38.mmio_write(0x00802C0C, 4, 0x00004008);
+        emu_38.mmio_read(0x00802C10, 4);
+        PER_CHECK(emu_38.memory().phys_read(0x00802C10, 4) == 264u, "BK7238 TEMP override");
+        emu_38.mmio_write(0x00802C0C, 4, 0);
         emu_38.mmio_write(0x00802C08, 4, 4);
         emu_38.mmio_write(0x00802C0C, 4, 0x00004008);
         PER_CHECK(emu_38.state.saradc_channel == 4, "BK7238 SARADC channel == 4");
