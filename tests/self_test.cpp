@@ -477,6 +477,62 @@ static bool check_pcap(CaseOut &o, std::vector<report::Check> &checks, const std
     return all_ok;
 }
 
+/* Generated expectations describe the initial state for these six boot
+ * tests. With fast timers enabled the firmware drives an output before the
+ * final marker. Keep the original expectations intact for both modes. */
+struct OutputChange {
+    const char *binary;
+    bool pwm;
+    int channel;
+    int final_value;
+    unsigned disabled; /* mask of PWM channels disabled after initialisation */
+};
+
+static const OutputChange *output_change(const TestCase &tc)
+{
+    static const OutputChange changes[] = {
+        {"firmwares/BK7231T_Tuya_ROOMLUX_B15515_A60_RGBCW_PWM_600Hz_1.1.2.bin", true, 2, 43333, 0},
+        {"firmwares/BK7231T_Tuya_TreatLife_RGB_LEDStrip_PWM_1000Hz_1.0.5.bin", true, 3, 26000, 0},
+        {"firmwares/BK7231N_Tuya_Feconn_MR16_RGBCT_5ch_PWM_1000Hz_1.3.21.bin", true, 3, 2600,
+         (1u << 1) | (1u << 4) | (1u << 5)},
+        {"firmwares/BK7231N_Tuya_Gleco_Bulb_5ch_PWM_5000Hz_CB2L_1.5.21.bin", true, 5, 5200, 0},
+        {"firmwares/BK7231N_Tuya_ledRGBPlafon_5ch_PWM_16000Hz_TuyaOS_3.3.43.bin", true, 2, 1625, 0},
+        {"firmwares/BK7238_DX-Smart_DX-WF24A_AT.bin", false, 26, 2, 0}
+    };
+    // The same image can also have tests without peripheral assertions.
+    if (!tc.n_pins || env_get("EMU_V1_TIMERS") == "0")
+        return 0;
+    for (size_t i = 0; i < sizeof(changes) / sizeof(changes[0]); ++i)
+        if (changes[i].pwm == (tc.n_pwm > 0) && strcmp(tc.binary, changes[i].binary) == 0)
+            return &changes[i];
+    return 0;
+}
+
+static const periph::PwmChan *find_pwm(const periph::DecodedState &state, int ch)
+{
+    for (size_t j = state.pwm_channels.size(); j > 0; --j)
+        if (state.pwm_channels[j - 1].ch == ch)
+            return &state.pwm_channels[j - 1]; /* dict: the last one wins */
+    return 0;
+}
+
+static bool initial_output_matches(const TestCase &tc, const periph::DecodedState &state)
+{
+    for (int i = 0; i < tc.n_pins; ++i) {
+        const PinWant &w = tc.pins[i];
+        std::map<int, u32>::const_iterator it = state.raw.find(w.pin);
+        if (it == state.raw.end() || it->second != (u32)w.want)
+            return false;
+    }
+    for (int i = 0; i < tc.n_pwm; ++i) {
+        const PwmWant &w = tc.pwm[i];
+        const periph::PwmChan *c = find_pwm(state, w.ch);
+        if (!c || c->period != (u32)w.period || !c->has_duty || c->duty != (u32)w.duty)
+            return false;
+    }
+    return true;
+}
+
 /* ------------------------------------------------------- run_test state */
 /* Shared between the reading loop and the http_probe thread (Python's lock). */
 struct RunShared {
@@ -487,16 +543,22 @@ struct RunShared {
     std::vector<bool> done;
     int remaining;
     StrList periph_lines;
+    bool track_batches;
+    std::vector<size_t> batch_ends;
     bool has_periph_exp;
     bool have_assert;
     StrList assert_lines;
     StrList uart1;
     long long insns;
-    RunShared() : remaining(0), has_periph_exp(false), have_assert(false), insns(-1) {}
+    RunShared() : remaining(0), track_batches(false), has_periph_exp(false), have_assert(false), insns(-1) {}
 
     /* caller holds lock */
     void complete_periph_boundary()
     {
+        // A report is a batch of register deltas. Partial batches mix old
+        // and new values, which can look like a state that never occurred.
+        if (track_batches && !have_assert && (batch_ends.empty() || batch_ends.back() != periph_lines.size()))
+            batch_ends.push_back(periph_lines.size());
         if (has_periph_exp && !have_assert && remaining == 0) {
             assert_lines = periph_lines;
             have_assert = true;
@@ -691,6 +753,8 @@ static CaseOut run_test(const Runner &R, const TestCase &tc)
                 if (sh->reqs[j].first == sh->reqs[k].first)
                     sh->reqs[k].second = sh->reqs[j].second;
     }
+    const OutputChange *change = output_change(tc);
+    sh->track_batches = change != 0;
     sh->has_periph_exp = tc.n_pins > 0 || tc.n_pwm > 0;
     std::string test_chip = chip_of(tc);
 
@@ -871,15 +935,49 @@ static CaseOut run_test(const Runner &R, const TestCase &tc)
     bool snapshot_captured = !sh->has_periph_exp || have_assert;
     o.periph_used = have_assert ? assert_lines : periph_lines;
     periph::DecodedState pd;
+    std::map<u32, u32> final_pwm;
     {
         std::map<int, u32> gpio;
+        periph::parse_lines(o.periph_used, gpio, final_pwm);
+        pd = periph::decode_state(gpio, final_pwm, test_chip, 0, 0, 0, 0, 0, 0, 0);
+    }
+    if (change) {
+        std::map<int, u32> gpio;
         std::map<u32, u32> pwm;
-        periph::parse_lines(o.periph_used, gpio, pwm);
-        pd = periph::decode_state(gpio, pwm, test_chip, 0, 0, 0, 0, 0, 0, 0);
+        bool initial = false, ramp = false;
+        u32 period = 0;
+        size_t start_line = 0;
+        for (size_t n = 0; n < sh->batch_ends.size(); ++n) {
+            size_t end_line = sh->batch_ends[n];
+            periph::parse_lines(StrList(o.periph_used.begin() + start_line, o.periph_used.begin() + end_line),
+                                gpio, pwm);
+            start_line = end_line;
+            periph::DecodedState state = periph::decode_state(gpio, pwm, test_chip, 0, 0, 0, 0, 0, 0, 0);
+            const periph::PwmChan *c = change->pwm ? find_pwm(state, change->channel) : 0;
+            if (!initial) {
+                initial = initial_output_matches(tc, state);
+                if (initial && !change->pwm)
+                    break;
+                if (initial && c)
+                    period = c->period;
+            } else if (c && c->period == period && c->has_duty && c->duty > 0 &&
+                       c->duty < (u32)change->final_value) {
+                ramp = true;
+                break;
+            }
+        }
+        if (!record_check(o, checks, "Initial output before timer update", initial,
+                          initial ? "complete report" : "no matching GPIO/PWM report"))
+            all_passed = false;
+        if (change->pwm && !record_check(o, checks, strf("PWM%d ramp after initial output", change->channel),
+                                         ramp, ramp ? "intermediate duty" : "no intermediate duty"))
+            all_passed = false;
     }
     for (int i = 0; i < tc.n_pins; i++) {
         int pin = tc.pins[i].pin, want = tc.pins[i].want;
         std::map<int, u32>::const_iterator it = pd.raw.find(pin);
+        if (change && !change->pwm && pin == change->channel)
+            want = change->final_value;
         bool got_any = pd.present && it != pd.raw.end();
         bool ok = snapshot_captured && pd.present && (want < 0 ? !got_any : (got_any && (long long)it->second == want));
         std::string label = want < 0 ? strf("GPIO P%d untouched", pin) : strf("GPIO P%d config = 0x%02X", pin, want);
@@ -893,10 +991,18 @@ static CaseOut run_test(const Runner &R, const TestCase &tc)
     }
     for (int i = 0; i < tc.n_pwm; i++) {
         int ch = tc.pwm[i].ch, want_period = tc.pwm[i].period, want_duty = tc.pwm[i].duty;
-        const periph::PwmChan *got = 0;
-        for (size_t j = 0; j < pd.pwm_channels.size(); j++)
-            if (pd.pwm_channels[j].ch == ch)
-                got = &pd.pwm_channels[j]; /* dict: the last one wins */
+        const periph::PwmChan *got = find_pwm(pd, ch);
+        if (change && (change->disabled & (1u << ch))) {
+            u32 ctrl = 0x100 + (ch / 2) * 0x40;
+            bool off = snapshot_captured && !got && final_pwm.count(ctrl)
+                       && !(final_pwm[ctrl] & (8u << (8 * (ch % 2))));
+            if (!record_check(o, checks, strf("PWM%d disabled after ramp", ch), off,
+                              off ? "enable bit clear" : "missing or active channel control"))
+                all_passed = false;
+            continue;
+        }
+        if (change && change->pwm && ch == change->channel)
+            want_duty = change->final_value;
         bool ok = snapshot_captured && got && (long long)got->period == want_period
                   && (want_duty < 0 || (got->has_duty && (long long)got->duty == want_duty));
         std::string label = want_duty < 0

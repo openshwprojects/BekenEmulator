@@ -340,6 +340,7 @@ private:
     u64 chunk_device_insns_;
     u64 max_insns_; /* EMU_MAX_INSNS: stop after this many device insns (0 = unlimited) */
     bool idle_skip_;
+    bool schedule_fast_timers_;
     u64 idle_chunks_skipped_, chunks_run_;
     u32 exc_epoch_;
 
@@ -473,6 +474,10 @@ private:
     void deep_sleep_reset(const std::string &reason, int pin);
     u32 trng_next();
     u32 old_pwm_timer_status_mask(u32 pwm_ctl);
+    bool v1_fast_timers() const { return schedule_fast_timers_ && chip->is_timer_v1(); }
+    bool split_pwm() const;
+    void sync_pwm_irq();
+    void sync_timer_irq();
     u64 network_now_us();
     void ensure_vector_page();
     static void on_swi_cb(void *ctx);

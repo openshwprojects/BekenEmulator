@@ -72,6 +72,13 @@ make check      # build and run module unit tests
 ./bekensim firmwares/OpenBK7231T_QIO_1.18.300_mathDemo.bin --only-uart -key TUYA
 ```
 
+Timers 0–2 run from the 26 MHz bank on BK7231, BK7231U, BK7231N and BK7238.
+The fixed SDK tick stays active. Set `EMU_V1_TIMERS=0` to disable the new
+scheduling and PWM handling. The split PWM block approximates period
+interrupts at slow-tick resolution (2 ms). An enabled timer with a zero
+reload reads the emulated clock without scheduling periodic interrupts.
+BK7252 and BK7252N keep their existing timer behaviour.
+
 ## Tests
 
 ```sh

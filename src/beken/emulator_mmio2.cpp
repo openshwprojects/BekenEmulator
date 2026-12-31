@@ -711,10 +711,19 @@ void BekenEmulator::mmio_write_regs(u32 address, int size, u32 value)
         u32 group = (address - PWMN_BASE) >> 6;
         state.pwmn_seen = true;
         state.pwmn_stat &= ~(((value >> 30) & 0x3) << (2 * group));
+        if (v1_fast_timers())
+            sync_pwm_irq();
     }
     if (PWM_BASE <= address && address < PWM_BASE + 0x1C0) {
         u32 off = address - PWM_BASE;
+        bool legacy_pending = (state.pwm_status & 0x3F) && !split_pwm();
         state.pwm_regs[off] = value;
+        if (legacy_pending && split_pwm()) {
+            // A later timer control write resolves an ambiguous first
+            // pair of reloads. Do not carry a legacy flag into the new bank.
+            state.pwm_status &= ~0x3Fu;
+            sync_pwm_irq();
+        }
         if (emit_insns_)
             state.pwm_dirty.insert(off);
     }
@@ -726,31 +735,59 @@ void BekenEmulator::mmio_write_regs(u32 address, int size, u32 value)
         } else if (address == 0x00802B1C)
             state.audio_dac_writes++;
     }
-    if (address == 0x00802A04) {
-        u32 w1c = value & 0x3F;
-        state.pwm_status = (state.pwm_status & ~0x3Fu) | (value & ~0x3Fu);
-        state.pwm_status &= ~w1c;
+    // TIMER0_2_READ_CTL: channel in bits 3:2, request in bit 0.
+    // With no reload, Woox polls a free-running clock without an IRQ.
+    if (address == PWM_BASE + 0x10 && (value & 1) && split_pwm()) {
+        unsigned idx = (value >> 2) & 3;
+        u32 count = 0;
+        if (idx < 3 && (state.timer0_2_ctl & (1u << idx))) {
+            u64 elapsed = state.insn_count;
+            if (state.hw_timer_due[idx]) {
+                u64 period = timer_period(state, idx);
+                elapsed = (elapsed + period - state.hw_timer_due[idx]) % period;
+            }
+            u32 divider = 1 + ((state.timer0_2_ctl >> 3) & 15);
+            count = (u32)(elapsed * 26 / ((TIMER_INSNS_PER_SEC / 1000000) * divider));
+        }
+        mem_.phys_write(PWM_BASE + 0x14, 4, count);
+    }
+    if ((address == PWM_BASE + 0x84 && !state.pwmn_seen && split_pwm()) ||
+        (address == PWM_BASE + 4 && !split_pwm())) {
+        if (v1_fast_timers()) {
+            state.pwm_status &= ~(value & 0x3Fu);
+            sync_pwm_irq();
+        } else {
+            state.pwm_status = (state.pwm_status & ~0x3Fu) | (value & ~0x3Fu);
+        }
     }
     if (address == 0x00802A0C) {
-        u32 old_enable = state.timer0_2_ctl & 0x7;
+        u32 old_ctl = state.timer0_2_ctl;
         u32 w1c = value & (0x7u << 7);
         state.timer0_2_ctl = (value & ~(0x7u << 7)) | (state.timer0_2_ctl & (0x7u << 7));
         state.timer0_2_ctl &= ~w1c;
-        timer_enable_changed(state, 0, old_enable, state.timer0_2_ctl);
+        timer_enable_changed(state, 0, old_ctl, state.timer0_2_ctl);
+        if (v1_fast_timers())
+            sync_timer_irq();
     }
     if (address == 0x00802A4C) {
-        u32 old_enable = state.timer3_5_ctl & 0x7;
+        u32 old_ctl = state.timer3_5_ctl;
         u32 w1c = value & (0x7u << 7);
         state.timer3_5_ctl = (value & ~(0x7u << 7)) | (state.timer3_5_ctl & (0x7u << 7));
         state.timer3_5_ctl &= ~w1c;
-        timer_enable_changed(state, 1, old_enable, state.timer3_5_ctl);
+        timer_enable_changed(state, 1, old_ctl, state.timer3_5_ctl);
+        if (v1_fast_timers())
+            sync_timer_irq();
     }
-    if (chip->is_timer_v2()) {
-        if (0x00802A00 <= address && address < 0x00802A0C)
-            state.hw_timer_counter[(address - 0x00802A00) / 4] = value;
-        else if (0x00802A40 <= address && address < 0x00802A4C)
-            state.hw_timer_counter[3 + (address - 0x00802A40) / 4] = value;
-    }
+    // Both revisions have programmable 26 MHz counters. Only v2 uses
+    // scheduled counters for the slower bank (v1 retains its SDK tick).
+    if (schedule_fast_timers_ && PWM_BASE <= address && address < PWM_BASE + 0x0C) {
+        int idx = (address - PWM_BASE) / 4;
+        state.hw_timer_counter[idx] = value;
+        // A live reload restarts just this channel. Zero cancels its IRQ.
+        if (chip->is_timer_v1() && (state.timer0_2_ctl & (1u << idx)))
+            state.hw_timer_due[idx] = value ? state.insn_count + timer_period(state, idx) : 0;
+    } else if (chip->is_timer_v2() && 0x00802A40 <= address && address < 0x00802A4C)
+        state.hw_timer_counter[3 + (address - 0x00802A40) / 4] = value;
 
     /* UART TX */
     if (address == UART1_FIFO_PORT) {
@@ -1072,15 +1109,18 @@ u64 BekenEmulator::timer_period(const SimState &s, int idx) const
     return p < 1 ? 1 : p;
 }
 
-void BekenEmulator::timer_enable_changed(SimState &s, int bank, u32 old_enable, u32 new_ctl)
+void BekenEmulator::timer_enable_changed(SimState &s, int bank, u32 old_ctl, u32 new_ctl)
 {
-    if (!chip->is_timer_v2())
+    if (!schedule_fast_timers_ || (bank && chip->is_timer_v1()))
         return;
+    // A divider change affects the whole bank. A status ACK alone
+    // must preserve the current deadlines.
+    bool restart = chip->is_timer_v1() && ((old_ctl ^ new_ctl) & (15u << 3));
     u32 enable = new_ctl & 0x7;
     for (int n = 0; n < 3; n++) {
         int idx = 3 * bank + n;
         if (enable & (1u << n)) {
-            if (!(old_enable & (1u << n)))
+            if ((restart || !(old_ctl & (1u << n))) && (chip->is_timer_v2() || s.hw_timer_counter[idx]))
                 s.hw_timer_due[idx] = s.insn_count + timer_period(s, idx);
         } else {
             s.hw_timer_due[idx] = 0;
@@ -1107,6 +1147,8 @@ void BekenEmulator::tick_hw_timers(SimState &s)
 
 u64 BekenEmulator::next_timer_due(const SimState &s) const
 {
+    if (!schedule_fast_timers_) // A snapshot may have been saved with timers enabled.
+        return 0;
     u64 best = 0;
     for (int idx = 0; idx < 6; idx++) {
         u64 due = s.hw_timer_due[idx];

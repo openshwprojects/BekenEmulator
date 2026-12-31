@@ -207,7 +207,14 @@ void BekenEmulator::mmio_read(u32 address, int size)
     if (has_extended_gpio && address == GPIO_INTLV3) { W(address, state.gpio_hw.read_mode_word(32, 8)); return; }
     if (has_extended_gpio && address == GPIO_INTSTA2) { W(address, (u32)((state.gpio_hw.int_status >> 32) & 0xFF)); return; }
 
-    if (address == 0x00802A04) { W(address, state.pwm_status); return; }
+    if (address == PWM_BASE + 4) {
+        W(address, split_pwm() ? state.hw_timer_counter[1] : state.pwm_status);
+        return;
+    }
+    if (address == PWM_BASE + 0x84 && !state.pwmn_seen && split_pwm()) {
+        W(address, state.pwm_status & 0x3Fu);
+        return;
+    }
     if ((address == PWMN_BASE + 0x24 || address == PWMN_BASE + 0x64 || address == PWMN_BASE + 0xA4) && has_pwm_new) {
         u32 cur = mem_.phys_read(address, 4);
         W(address, cur & ~0x3u);
@@ -223,6 +230,8 @@ void BekenEmulator::mmio_read(u32 address, int size)
     if (address == 0x00802A0C) { W(address, state.timer0_2_ctl); return; }
     if (address == 0x00802A10 || address == 0x00802A50) {
         u32 cur = mem_.phys_read(address, 4);
+        if (address == PWM_BASE + 0x10 && v1_fast_timers() && !split_pwm())
+            return; // legacy PWM1 period, not a timer read request
         W(address, cur & ~0x1u);
         return;
     }

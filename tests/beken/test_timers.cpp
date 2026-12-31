@@ -164,6 +164,161 @@ static bool test_next_timer_due_bounds_idle_skipping()
     return true;
 }
 
+static u32 rd(BekenEmulator &emu, u32 address)
+{
+    emu.mmio_read(address, 4);
+    return emu.memory().phys_read(address, 4);
+}
+
+static BekenEmulator *make_v1(const char *chip, const char *setting = 0)
+{
+    std::string saved = env_get("EMU_V1_TIMERS");
+    env_set("EMU_V1_TIMERS", setting);
+    BekenEmulator *emu = make_emu(chip);
+    env_set("EMU_V1_TIMERS", saved.empty() ? 0 : saved.c_str());
+    return emu;
+}
+
+static bool test_v1_fast_bank()
+{
+    const char *names[] = {"BK7231", "BK7231U", "BK7231N", "BK7238"};
+    for (int i = 0; i < 4; ++i) {
+        BekenEmulator *legacy = make_v1(names[i], "0");
+        BekenEmulator *emu = make_v1(names[i]);
+        wr(*legacy, BANK0_COUNTER, 26000);
+        wr(*legacy, BANK0_CTL, 1);
+        step(*legacy, SECOND / 500);
+        u64 next = 0;
+        PT_CHECK(!A::next_timer_due(*legacy, legacy->state, next), "v1 timers disabled");
+        PT_CHECK(!(ctl_of(*legacy, 0) & STATUS0), "no fast tick when disabled");
+        legacy->state.hw_timer_due[0] = legacy->state.insn_count + 1;
+        PT_CHECK(!A::next_timer_due(*legacy, legacy->state, next), "ignore restored deadline when off");
+        step(*legacy, 1);
+        PT_CHECK(!(ctl_of(*legacy, 0) & STATUS0), "ignore restored fast timer when off");
+        delete legacy;
+        for (int ch = 0; ch < 3; ++ch) {
+            u32 enable = 1u << ch, status = STATUS0 << ch;
+            wr(*emu, BANK0_COUNTER + ch * 4, 26000);
+            PT_CHECK(rd(*emu, BANK0_COUNTER + ch * 4) == 26000, "reload before enable");
+            wr(*emu, BANK0_CTL, enable | 8); // divide by two
+            u64 due = 0;
+            PT_CHECK(A::next_timer_due(*emu, emu->state, due) &&
+                     due == emu->state.insn_count + SECOND / 500, names[i]);
+            step(*emu, SECOND / 1000);
+            wr(*emu, BANK0_COUNTER + 0x10, 1 | (ch << 2));
+            PT_CHECK(!(rd(*emu, BANK0_COUNTER + 0x10) & 1), "read request complete");
+            PT_CHECK(rd(*emu, BANK0_COUNTER + 0x14) == 13000, "selected counter with divider");
+            step(*emu, SECOND / 1000 - 1);
+            PT_CHECK(!(ctl_of(*emu, 0) & status), "no early interrupt");
+            step(*emu, 1);
+            PT_CHECK((ctl_of(*emu, 0) & (7u << 7)) == status, names[i]);
+            wr(*emu, BANK0_CTL, status);
+            PT_CHECK(rd(*emu, BANK0_COUNTER + ch * 4) == 26000, "reload after disable");
+            step(*emu, SECOND / 500);
+            PT_CHECK(!(ctl_of(*emu, 0) & status), "ack and disable");
+            PT_CHECK(ctl_of(*emu, 1) & STATUS0, "fixed tick still running");
+        }
+        delete emu;
+    }
+    return true;
+}
+
+static bool test_v1_live_reload()
+{
+    BekenEmulator *emu = make_v1("BK7231");
+    wr(*emu, BANK0_CTL, 2);
+    step(*emu, 1000);
+    wr(*emu, BANK0_COUNTER + 0x10, 5);
+    PT_CHECK(rd(*emu, BANK0_COUNTER + 0x14) == 5200, "Woox free-running timer 1");
+    u64 next = 0;
+    PT_CHECK(!A::next_timer_due(*emu, emu->state, next), "no IRQ for zero reload");
+    wr(*emu, BANK0_COUNTER + 4, 26000);
+    step(*emu, 1000);
+    PT_CHECK(emu->state.hw_timer_due[1] == 6000, "reload after enable arms timer");
+    wr(*emu, BANK0_COUNTER + 4, 13000);
+    wr(*emu, BANK0_COUNTER + 0x10, 5);
+    PT_CHECK(!rd(*emu, BANK0_COUNTER + 0x14), "shorter reload restarts counter");
+    wr(*emu, BANK0_CTL, 2 | (15u << 3));
+    step(*emu, 4000);
+    wr(*emu, BANK0_COUNTER + 0x10, 5);
+    PT_CHECK(rd(*emu, BANK0_COUNTER + 0x14) == 1300, "four-bit divider");
+    PT_CHECK(emu->state.hw_timer_due[1] == 42000, "new deadline follows divider");
+    wr(*emu, BANK0_COUNTER + 4, 0);
+    step(*emu, 50000);
+    PT_CHECK(!A::next_timer_due(*emu, emu->state, next) && !(ctl_of(*emu, 0) & (7u << 7)),
+             "zero reload cancels the deadline");
+    delete emu;
+    return true;
+}
+
+static bool test_v1_pwm_irq()
+{
+    const u32 pwm = BANK0_COUNTER + 0x80, irq = 1u << 9, icu = 0x0080204C;
+    BekenEmulator *emu = make_v1("BK7231");
+    emu->state.icu_int_enable |= irq;
+    wr(*emu, BANK0_COUNTER, 0x7000);
+    wr(*emu, BANK0_CTL, 1);
+    step(*emu, SLOW_TICK_INSNS);
+    PT_CHECK(!(rd(*emu, icu) & irq), "timer reload must not trigger PWM3");
+    wr(*emu, BANK0_CTL, STATUS0);
+    PT_CHECK(rd(*emu, icu) & ICU_BIT_TIMER, "slow bank IRQ survives fast ACK");
+    wr(*emu, BANK1_CTL, STATUS0);
+    PT_CHECK(!(rd(*emu, icu) & ICU_BIT_TIMER), "last timer ACK drops IRQ immediately");
+    wr(*emu, BANK0_COUNTER + 4, 26000);
+    emu->state.icu_int_enable &= ~irq;
+    for (int ch = 0; ch < 5; ++ch)
+        wr(*emu, pwm + 8 + 12 * ch, 26000);
+    wr(*emu, pwm, 0x1FB73);
+    step(*emu, SLOW_TICK_INSNS);
+    PT_CHECK(rd(*emu, pwm + 4) == 3, "period flags exclude capture and IRQ-disabled channels");
+    PT_CHECK(!(rd(*emu, icu) & irq), "ICU masks delivery");
+    emu->state.icu_int_enable |= irq;
+    PT_CHECK(rd(*emu, icu) & irq, "latched IRQ after unmask");
+    wr(*emu, pwm + 4, 1);
+    PT_CHECK(rd(*emu, pwm + 4) == 2 && (rd(*emu, icu) & irq), "partial PWM ACK");
+    wr(*emu, pwm + 4, 2);
+    PT_CHECK(!rd(*emu, pwm + 4) && !(rd(*emu, icu) & irq), "last PWM ACK drops IRQ immediately");
+    PT_CHECK(rd(*emu, BANK0_COUNTER + 4) == 26000, "PWM ACK preserves timer 1");
+    wr(*emu, BANK0_COUNTER + 0x100, 9);
+    step(*emu, SLOW_TICK_INSNS);
+    PT_CHECK(!(rd(*emu, icu) & irq), "grouped PWM suppresses old period flags");
+    delete emu;
+    return true;
+}
+
+static bool test_v1_pwm_layout()
+{
+    BekenEmulator *emu = make_v1("BK7231");
+    emu->state.icu_int_enable |= 1u << 9;
+    wr(*emu, BANK0_COUNTER, 0x7007);
+    wr(*emu, BANK0_COUNTER + 8, 52000);
+    wr(*emu, BANK0_COUNTER + 0x20, 26000);
+    wr(*emu, BANK0_COUNTER + 0x10, 5);
+    PT_CHECK(rd(*emu, BANK0_COUNTER + 0x10) == 5, "legacy PWM1 period is not a read request");
+    step(*emu, SLOW_TICK_INSNS);
+    PT_CHECK(rd(*emu, BANK0_COUNTER + 4) == 9, "legacy PWM0 and PWM3 flags");
+    wr(*emu, BANK0_COUNTER + 4, 1);
+    PT_CHECK(rd(*emu, BANK0_COUNTER + 4) == 8, "legacy partial ACK preserves sibling");
+    wr(*emu, BANK0_COUNTER, 0);
+    for (int i = 0; i < 2; ++i) {
+        wr(*emu, BANK0_COUNTER + 4, 8);
+        PT_CHECK(!rd(*emu, BANK0_COUNTER + 4), "legacy ACK after stopping the last channel");
+    }
+    wr(*emu, BANK0_COUNTER, 0x7007);
+    step(*emu, SLOW_TICK_INSNS);
+    wr(*emu, BANK0_CTL, 0);
+    step(*emu, SLOW_TICK_INSNS);
+    PT_CHECK(!(emu->state.pending_irqs & (1u << 9)), "zero control write disambiguates timer bank");
+    delete emu;
+    emu = make_v1("BK7252N");
+    wr(*emu, BANK0_COUNTER, 26000);
+    wr(*emu, BANK0_CTL, 1);
+    step(*emu, SLOW_TICK_INSNS);
+    PT_CHECK(!(ctl_of(*emu, 0) & STATUS0) && (ctl_of(*emu, 1) & STATUS0), "BK7252N fixed tick");
+    delete emu;
+    return true;
+}
+
 static bool test_other_chips_keep_the_fixed_tick()
 {
     const char *names[3] = {"BK7231", "BK7231N", "BK7238"};
@@ -195,6 +350,10 @@ int timers_tests()
         {"test_missed_periods_coalesce_into_one_tick", test_missed_periods_coalesce_into_one_tick},
         {"test_acknowledged_status_drops_the_interrupt", test_acknowledged_status_drops_the_interrupt},
         {"test_next_timer_due_bounds_idle_skipping", test_next_timer_due_bounds_idle_skipping},
+        {"test_v1_fast_bank", test_v1_fast_bank},
+        {"test_v1_live_reload", test_v1_live_reload},
+        {"test_v1_pwm_irq", test_v1_pwm_irq},
+        {"test_v1_pwm_layout", test_v1_pwm_layout},
         {"test_other_chips_keep_the_fixed_tick", test_other_chips_keep_the_fixed_tick},
     };
     int n = (int)(sizeof(tests) / sizeof(tests[0]));
