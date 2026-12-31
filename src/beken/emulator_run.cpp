@@ -250,6 +250,22 @@ void BekenEmulator::pacing()
         atomic_set(&stopping_, 1);
 }
 
+void BekenEmulator::sync_pwm_irq()
+{
+    if ((state.pwmn_seen ? state.pwmn_stat : (state.pwm_status & 0x3F)))
+        state.pending_irqs |= (1u << 9);
+    else
+        state.pending_irqs &= ~(1u << 9);
+}
+
+void BekenEmulator::sync_timer_irq()
+{
+    if ((state.timer0_2_ctl & (0x7u << 7)) || (state.timer3_5_ctl & (0x7u << 7)))
+        state.pending_irqs |= (1u << 8);
+    else
+        state.pending_irqs &= ~(1u << 8);
+}
+
 void BekenEmulator::pacing_inner()
 {
     if (ui_view_req_)
@@ -329,10 +345,24 @@ void BekenEmulator::pacing_inner()
                 out_flush();
             }
         }
-        if ((state.icu_int_enable & (1u << 9)) && !state.pwmn_seen) {
-            std::map<u32, u32>::const_iterator pit = state.pwm_regs.find(0);
-            u32 pwm_ctl = pit != state.pwm_regs.end() ? pit->second : 0;
-            state.pwm_status |= old_pwm_timer_status_mask(pwm_ctl);
+        if (!state.pwmn_seen) {
+            // Split block: approximate one period per slow tick. Capture
+            // modes need an input edge. Masking the ICU only gates delivery.
+            std::map<u32, u32>::const_iterator pit = state.pwm_regs.find(0x80);
+            if (pit != state.pwm_regs.end() && split_pwm()) {
+                for (int ch = 0; ch < 6; ++ch) {
+                    u32 ctrl = (pit->second >> (4 * ch)) & 15;
+                    if (ctrl != 3 && ctrl != 7) // enabled PWM or timer with IRQ
+                        continue;
+                    std::map<u32, u32>::const_iterator end = state.pwm_regs.find(0x88 + 12 * ch);
+                    if (end != state.pwm_regs.end() && end->second)
+                        state.pwm_status |= 1u << ch;
+                }
+            } else if ((state.icu_int_enable & (1u << 9)) && !split_pwm()) {
+                pit = state.pwm_regs.find(0);
+                if (pit != state.pwm_regs.end())
+                    state.pwm_status |= old_pwm_timer_status_mask(pit->second);
+            }
         }
         if ((state.icu_int_enable & (1u << 8)) && chip->is_timer_v1()) {
             if (chip->bktimer_v2)
@@ -362,17 +392,10 @@ void BekenEmulator::pacing_inner()
         }
     }
 
-    if ((state.pwmn_seen ? state.pwmn_stat : (state.pwm_status & 0x3F)))
-        state.pending_irqs |= (1u << 9);
-    else
-        state.pending_irqs &= ~(1u << 9);
-
+    sync_pwm_irq();
     if (schedule_fast_timers_ && (chip->is_timer_v2() || (state.timer0_2_ctl & 7)))
         tick_hw_timers(state);
-    if ((state.timer0_2_ctl & (0x7u << 7)) || (state.timer3_5_ctl & (0x7u << 7)))
-        state.pending_irqs |= (1u << 8);
-    else
-        state.pending_irqs &= ~(1u << 8);
+    sync_timer_irq();
 
     u32 ready = state.pending_irqs & state.icu_int_enable;
     if (ready & 0x0000FFFF)

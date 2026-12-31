@@ -190,9 +190,8 @@ BekenEmulator::BekenEmulator(const Bytes &raw_flash, const Bytes &bootloader, co
         long long n;
         max_insns_ = (!c.empty() && parse_int(c, 10, n)) ? (u64)n : 0;
     }
-    // Some v1 firmware also needs PWM interrupts and counter readback once
-    // timer callbacks run. Keep the new scheduling opt-in on those models.
-    schedule_fast_timers_ = chip->is_timer_v2() || env_get("EMU_V1_TIMERS") == "1";
+    schedule_fast_timers_ = chip->is_timer_v2() ||
+        ((is_bk7231 || chip_variant == "BK7238") && env_get("EMU_V1_TIMERS") != "0");
     idle_skip_ = env_get("EMU_IDLE_SKIP") != "0";
     idle_chunks_skipped_ = chunks_run_ = 0;
     exc_epoch_ = 0;
@@ -498,6 +497,35 @@ void BekenEmulator::sync_gpio_irq()
         state.pending_irqs |= (1u << 7);
     else
         state.pending_irqs &= ~(1u << 7);
+}
+
+// BK7231 also runs older BK7231Q firmware with PWM at +0, where
+// later chips have timer reloads. Neither a reload resembling PWM_CTL
+// nor a zero timer enable mask is sufficient to identify that layout.
+bool BekenEmulator::split_pwm() const
+{
+    if (!v1_fast_timers())
+        return false;
+    const std::map<u32, u32> &regs = state.pwm_regs;
+    // Even a write of zero to a timer control register disambiguates it.
+    if (chip_variant != "BK7231" || state.pwmn_seen || regs.count(0x0C) ||
+        regs.count(0x4C) || regs.count(0x80) || regs.count(0x84))
+        return true;
+    std::map<u32, u32>::const_iterator status = regs.find(4);
+    if (status != regs.end() && (status->second & ~0x3Fu))
+        return true; // too wide for legacy PWM status
+    // A legacy channel has a matching period word at +8+8*n. Keep
+    // recognising its status while the ISR stops it and repeats the ACK.
+    std::map<u32, u32>::const_iterator ctl = regs.find(0);
+    if (ctl != regs.end()) {
+        u32 ack = status != regs.end() ? status->second : 0;
+        for (int ch = 0; ch < 6; ++ch) {
+            u32 control = (ctl->second >> (4 * ch)) & 15;
+            if (((control & 1) || ((state.pwm_status | ack) & (1u << ch))) && regs.count(8 + 8 * ch))
+                return false;
+        }
+    }
+    return true;
 }
 
 u32 BekenEmulator::old_pwm_timer_status_mask(u32 pwm_ctl)
