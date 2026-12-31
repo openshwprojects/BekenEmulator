@@ -164,6 +164,32 @@ static bool test_next_timer_due_bounds_idle_skipping()
     return true;
 }
 
+static bool test_v1_fast_bank()
+{
+    const char *names[] = {"BK7231", "BK7231U", "BK7231N", "BK7238"};
+    for (int i = 0; i < 4; ++i) {
+        BekenEmulator *emu = make_emu(names[i]);
+        for (int ch = 0; ch < 3; ++ch) {
+            u32 enable = 1u << ch, status = STATUS0 << ch;
+            wr(*emu, BANK0_COUNTER + ch * 4, 26000);
+            wr(*emu, BANK0_CTL, enable | 8); // divide by two
+            u64 due = 0;
+            PT_CHECK(A::next_timer_due(*emu, emu->state, due) &&
+                     due == emu->state.insn_count + SECOND / 500, names[i]);
+            step(*emu, SECOND / 500 - 1);
+            PT_CHECK(!(ctl_of(*emu, 0) & status), "no early interrupt");
+            step(*emu, 1);
+            PT_CHECK((ctl_of(*emu, 0) & (7u << 7)) == status, names[i]);
+            wr(*emu, BANK0_CTL, status);
+            step(*emu, SECOND / 500);
+            PT_CHECK(!(ctl_of(*emu, 0) & status), "ack and disable");
+            PT_CHECK(ctl_of(*emu, 1) & STATUS0, "fixed tick still running");
+        }
+        delete emu;
+    }
+    return true;
+}
+
 static bool test_other_chips_keep_the_fixed_tick()
 {
     const char *names[3] = {"BK7231", "BK7231N", "BK7238"};
@@ -195,6 +221,7 @@ int timers_tests()
         {"test_missed_periods_coalesce_into_one_tick", test_missed_periods_coalesce_into_one_tick},
         {"test_acknowledged_status_drops_the_interrupt", test_acknowledged_status_drops_the_interrupt},
         {"test_next_timer_due_bounds_idle_skipping", test_next_timer_due_bounds_idle_skipping},
+        {"test_v1_fast_bank", test_v1_fast_bank},
         {"test_other_chips_keep_the_fixed_tick", test_other_chips_keep_the_fixed_tick},
     };
     int n = (int)(sizeof(tests) / sizeof(tests[0]));
