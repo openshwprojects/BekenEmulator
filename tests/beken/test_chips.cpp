@@ -195,6 +195,30 @@ static bool test_pwm_and_saradc_variants()
     return true;
 }
 
+static bool test_bk7231n_saradc_selector()
+{
+    BekenEmulator *emu = make_emu("BK7231N");
+    emu->setup();
+    const u32 cfg = 0x00802C00u;
+    const int channels[] = {0, 7, 8, 9, 12, 0};
+    for (int i = 0; i <= 12; ++i)
+        emu->set_adc_input(i, 100 + i);
+    for (size_t i = 0; i < sizeof(channels) / sizeof(channels[0]); ++i) {
+        int ch = channels[i];
+        /* Exercise bit 6 independently of the delay bit (7). */
+        emu->mmio_write(cfg, 4, 0x00200907u | (ch << 3) | ((i & 1) << 7));
+        PT_CHECK(emu->state.saradc_channel == ch, "BK7231N four-bit SARADC selector");
+        PT_CHECK(emu->state.saradc_pending == 32, "BK7231N conversion started");
+        emu->mmio_read(cfg + 4, 4);
+        PT_CHECK(emu->memory().phys_read(cfg + 4, 4) == 100u + ch, "BK7231N raw ADC sample");
+        emu->mmio_read(cfg + 16, 4);
+        PT_CHECK(emu->memory().phys_read(cfg + 16, 4) == 100u + ch, "BK7231N post-STA sample");
+        emu->mmio_write(cfg, 4, 0);
+    }
+    delete emu;
+    return true;
+}
+
 static bool find_region(BekenEmulator &emu, u32 address, u32 &begin_out, u32 &size_out)
 {
     std::vector<std::pair<u32, u32> > regs;
@@ -365,6 +389,7 @@ int chips_tests()
         {"test_gpio_pins", test_gpio_pins},
         {"test_periph_pin_layout", test_periph_pin_layout},
         {"test_pwm_and_saradc_variants", test_pwm_and_saradc_variants},
+        {"test_bk7231n_saradc_selector", test_bk7231n_saradc_selector},
         {"test_memory_map", test_memory_map},
         {"test_memory_map_after_reset", test_memory_map_after_reset},
         {"test_gdma_channel_layout", test_gdma_channel_layout},
