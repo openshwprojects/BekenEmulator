@@ -340,6 +340,7 @@ private:
     u64 chunk_device_insns_;
     u64 max_insns_; /* EMU_MAX_INSNS: stop after this many device insns (0 = unlimited) */
     bool idle_skip_;
+    bool schedule_fast_timers_;
     u64 idle_chunks_skipped_, chunks_run_;
     u32 exc_epoch_;
 

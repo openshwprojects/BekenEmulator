@@ -190,6 +190,9 @@ BekenEmulator::BekenEmulator(const Bytes &raw_flash, const Bytes &bootloader, co
         long long n;
         max_insns_ = (!c.empty() && parse_int(c, 10, n)) ? (u64)n : 0;
     }
+    // Some v1 firmware also needs PWM interrupts and counter readback once
+    // timer callbacks run. Keep the new scheduling opt-in on those models.
+    schedule_fast_timers_ = chip->is_timer_v2() || env_get("EMU_V1_TIMERS") == "1";
     idle_skip_ = env_get("EMU_IDLE_SKIP") != "0";
     idle_chunks_skipped_ = chunks_run_ = 0;
     exc_epoch_ = 0;

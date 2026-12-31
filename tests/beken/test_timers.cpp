@@ -168,7 +168,23 @@ static bool test_v1_fast_bank()
 {
     const char *names[] = {"BK7231", "BK7231U", "BK7231N", "BK7238"};
     for (int i = 0; i < 4; ++i) {
+        std::string saved = env_get("EMU_V1_TIMERS");
+        env_set("EMU_V1_TIMERS", 0);
+        BekenEmulator *legacy = make_emu(names[i]);
+        env_set("EMU_V1_TIMERS", "1");
         BekenEmulator *emu = make_emu(names[i]);
+        env_set("EMU_V1_TIMERS", saved.empty() ? 0 : saved.c_str());
+        wr(*legacy, BANK0_COUNTER, 26000);
+        wr(*legacy, BANK0_CTL, 1);
+        step(*legacy, SECOND / 500);
+        u64 next = 0;
+        PT_CHECK(!A::next_timer_due(*legacy, legacy->state, next), "v1 timers opt in");
+        PT_CHECK(!(ctl_of(*legacy, 0) & STATUS0), "no default fast tick");
+        legacy->state.hw_timer_due[0] = legacy->state.insn_count + 1;
+        PT_CHECK(!A::next_timer_due(*legacy, legacy->state, next), "ignore restored deadline when off");
+        step(*legacy, 1);
+        PT_CHECK(!(ctl_of(*legacy, 0) & STATUS0), "ignore restored fast timer when off");
+        delete legacy;
         for (int ch = 0; ch < 3; ++ch) {
             u32 enable = 1u << ch, status = STATUS0 << ch;
             wr(*emu, BANK0_COUNTER + ch * 4, 26000);

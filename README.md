@@ -72,6 +72,11 @@ make check      # build and run module unit tests
 ./bekensim firmwares/OpenBK7231T_QIO_1.18.300_mathDemo.bin --only-uart -key TUYA
 ```
 
+Set `EMU_V1_TIMERS=1` to schedule programmable 26 MHz timers 0–2 on BK7231,
+BK7231U, BK7231N and BK7238. The fixed SDK tick stays active. This is experimental
+because some stock firmware also needs PWM interrupts and timer counter readback
+when its callbacks run. BK7252-family timers are always scheduled.
+
 ## Tests
 
 ```sh

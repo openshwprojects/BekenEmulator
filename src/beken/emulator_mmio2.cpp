@@ -747,7 +747,7 @@ void BekenEmulator::mmio_write_regs(u32 address, int size, u32 value)
     }
     // Both revisions have programmable 26 MHz counters. Only v2 uses
     // scheduled counters for the slower bank (v1 retains its SDK tick).
-    if (0x00802A00 <= address && address < 0x00802A0C)
+    if (schedule_fast_timers_ && 0x00802A00 <= address && address < 0x00802A0C)
         state.hw_timer_counter[(address - 0x00802A00) / 4] = value;
     else if (chip->is_timer_v2() && 0x00802A40 <= address && address < 0x00802A4C)
         state.hw_timer_counter[3 + (address - 0x00802A40) / 4] = value;
@@ -1074,7 +1074,7 @@ u64 BekenEmulator::timer_period(const SimState &s, int idx) const
 
 void BekenEmulator::timer_enable_changed(SimState &s, int bank, u32 old_enable, u32 new_ctl)
 {
-    if (bank && chip->is_timer_v1())
+    if (!schedule_fast_timers_ || (bank && chip->is_timer_v1()))
         return;
     u32 enable = new_ctl & 0x7;
     for (int n = 0; n < 3; n++) {
@@ -1107,6 +1107,8 @@ void BekenEmulator::tick_hw_timers(SimState &s)
 
 u64 BekenEmulator::next_timer_due(const SimState &s) const
 {
+    if (!schedule_fast_timers_) // A snapshot may have been saved with timers enabled.
+        return 0;
     u64 best = 0;
     for (int idx = 0; idx < 6; idx++) {
         u64 due = s.hw_timer_due[idx];
