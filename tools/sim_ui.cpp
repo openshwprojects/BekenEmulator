@@ -421,12 +421,7 @@ void SimUI::build(const std::string &initial_image)
     bind(var_adc, Var::LABEL, lbl_adc, false);
     var_adc.set(strf("ADC: idle (default %d / %.2fV)", periph::DEFAULT_ADC_RAW, periph::DEFAULT_ADC_RAW * 3.3 / 1023.0));
     lbl_adc_ch = mk_label("Ch:", p);
-    StrList adc_chs;
-    const char *const adc_ch_items[] = {"0 (VBAT)", "1 (P4)", "2 (P5)", "3 (P23)", "4 (P2)", "5 (P3)",
-                                        "6 (P12)", "7 (P13)", "P26", "P24", "P20", 0};
-    for (int i = 0; adc_ch_items[i]; i++)
-        adc_chs.push_back(adc_ch_items[i]);
-    cmb_adc_ch = mk_combo(p, adc_chs);
+    cmb_adc_ch = mk_combo(p, StrList());
     bind(var_adc_ch, Var::COMBO, cmb_adc_ch, false);
     var_adc_ch.set("3");
     lbl_adc_val = mk_label("Val:", p);

@@ -511,8 +511,6 @@ void SimUI::populate_adc_channels(const std::string &chip)
 {
     if (!cmb_adc_ch)
         return;
-    static const char *const beken_items[] = {"0 (VBAT)", "1 (P4)", "2 (P5)", "3 (P23)", "4 (P2)", "5 (P3)",
-                                              "6 (P12)", "7 (P13)", "P26", "P24", "P20", 0};
     static const char *const esp32_items[] = {
         "ADC1_CH0 (GPIO36)", "ADC1_CH1 (GPIO37)", "ADC1_CH2 (GPIO38)", "ADC1_CH3 (GPIO39)",
         "ADC1_CH4 (GPIO32)", "ADC1_CH5 (GPIO33)", "ADC1_CH6 (GPIO34)", "ADC1_CH7 (GPIO35)",
@@ -527,26 +525,24 @@ void SimUI::populate_adc_channels(const std::string &chip)
         "ADC2_CH4 (GPIO15)", "ADC2_CH5 (GPIO16)", "ADC2_CH6 (GPIO17)", "ADC2_CH7 (GPIO18)",
         "ADC2_CH8 (GPIO19)", "ADC2_CH9 (GPIO20)", 0};
     static const char *const esp8266_items[] = {"TOUT (A0)", 0};
-    const char *const *items = chip == "ESP32-S3" ? esp32s3_items :
-        (chip == "ESP32" ? esp32_items : (chip == "ESP8266" ? esp8266_items : beken_items));
+    const char *const *esp = chip == "ESP32-S3" ? esp32s3_items :
+        (chip == "ESP32" ? esp32_items : (chip == "ESP8266" ? esp8266_items : 0));
+    StrList items;
+    if (esp) {
+        for (int i = 0; esp[i]; ++i)
+            items.push_back(esp[i]);
+    } else {
+        items = periph::adc_channel_choices(chip);
+    }
     std::string prev = var_adc_ch.get();
     SendMessageW(cmb_adc_ch, CB_RESETCONTENT, 0, 0);
     bool keep = false;
-    for (int i = 0; items[i]; i++) {
+    for (size_t i = 0; i < items.size(); ++i) {
         SendMessageW(cmb_adc_ch, CB_ADDSTRING, 0, (LPARAM)widen(items[i]).c_str());
         if (prev == items[i])
             keep = true;
     }
-    if (keep)
-        var_adc_ch.set(prev);
-    else if (chip == "ESP32-S3")
-        var_adc_ch.set("ADC1_CH0 (GPIO1)");
-    else if (chip == "ESP32")
-        var_adc_ch.set("ADC1_CH0 (GPIO36)");
-    else if (chip == "ESP8266")
-        var_adc_ch.set("TOUT (A0)");
-    else
-        var_adc_ch.set("3 (P23)");
+    var_adc_ch.set(keep ? prev : items[esp ? 0 : 3]);
 }
 
 void SimUI::chip_changed()

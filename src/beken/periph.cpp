@@ -237,18 +237,34 @@ static int PWM_PIN_CH(int pin)
 }
 
 /* ---------------------------------------------------------------- SARADC */
-std::map<int, int> adc_channel_pins(const std::string &chip)
+static int adc_temp_channel(const std::string &chip)
+{
+    if (chip == "BK7252") return 8;
+    if (chip == "BK7252N") return 9;
+    return 7;
+}
+
+static std::map<int, int> adc_pin_map(const std::string &chip, bool &known)
 {
     std::map<int, int> m;
     std::string c = upper(pyc::py_strip(chip));
+    known = true;
     if (c == "BK7238") {
-        m[1] = 20; m[2] = 22; m[3] = 23; m[4] = 26; m[5] = 24; m[6] = 28;
-    } else if (c == "BK7252N") {
-        m[1] = 26; m[2] = 24; m[3] = 20; m[4] = 28; m[5] = 1; m[6] = 10; m[7] = 13;
+        m[1] = 26; m[2] = 24; m[3] = 20; m[4] = 28; m[5] = 1; m[6] = 10;
+    } else if (c == "BK7231" || c == "BK7231T" || c == "BK7231U" || c == "BK7252" || c == "BK7252N") {
+        m[1] = 4; m[2] = 5; m[3] = 23; m[4] = 2; m[5] = 3; m[6] = 12; m[7] = 13;
     } else {
+        known = c == "BK7231N" || c == "BK7231M" || c == "BL2028N";
+        /* Keep OpenBeken's P13 alias for channel 7 on the N family. */
         m[1] = 26; m[2] = 24; m[3] = 23; m[4] = 28; m[5] = 22; m[6] = 21; m[7] = 13;
     }
     return m;
+}
+
+std::map<int, int> adc_channel_pins(const std::string &chip)
+{
+    bool known;
+    return adc_pin_map(chip, known);
 }
 
 static int adc_fallback_pin_to_channel(int pin)
@@ -265,23 +281,37 @@ static int adc_fallback_pin_to_channel(int pin)
     }
 }
 
-std::string adc_channel_label(int channel, const std::string &chip)
+static std::string adc_channel_name(int channel, const std::string &chip)
 {
     if (channel == 0)
-        return "ch0(VBAT)";
+        return "VBAT";
     std::string c = upper(pyc::py_strip(chip));
     std::map<int, int> pins = adc_channel_pins(c);
     std::map<int, int>::const_iterator it = pins.find(channel);
-    bool has_pin = (it != pins.end());
-    if (channel == 7 && (c == "BK7231N" || c == "BK7231M" || c == "BL2028N" || c == "BK7238"))
-        return has_pin ? "ch7(TEMP/P13)" : "ch7(TEMP)";
-    if (has_pin)
-        return strf("ch%d(P%d)", channel, it->second);
-    if (channel == 8)
-        return "ch8(TEMP/TSSI)";
-    if (channel == 9)
-        return "ch9(TEMP)";
-    return strf("ch%d", channel);
+    if (channel == adc_temp_channel(c))
+        return it == pins.end() ? "TEMP" : strf("TEMP/P%d", it->second);
+    if (it != pins.end())
+        return strf("P%d", it->second);
+    if (channel == 8 && (c == "BK7238" || c == "BK7252N" || c == "BK7231N" || c == "BK7231M" || c == "BL2028N"))
+        return "TSSI";
+    return "";
+}
+
+std::string adc_channel_label(int channel, const std::string &chip)
+{
+    std::string name = adc_channel_name(channel, chip);
+    return name.empty() ? strf("ch%d", channel) : strf("ch%d(%s)", channel, name.c_str());
+}
+
+StrList adc_channel_choices(const std::string &chip)
+{
+    StrList items;
+    int temp = adc_temp_channel(upper(pyc::py_strip(chip)));
+    for (int ch = 0; ch <= 7; ++ch)
+        items.push_back(strf("%d (%s)", ch, adc_channel_name(ch, chip).c_str()));
+    if (temp > 7)
+        items.push_back(strf("%d (TEMP)", temp));
+    return items;
 }
 
 bool parse_adc_channel(const std::string &target, const std::string &chip, int &out, std::string *err)
@@ -302,9 +332,7 @@ bool parse_adc_channel(const std::string &target, const std::string &chip, int &
     }
     if (head == "temp") {
         std::string c = upper(pyc::py_strip(chip));
-        if (c == "BK7252") out = 8;
-        else if (c == "BK7252N") out = 9;
-        else out = 7;
+        out = adc_temp_channel(c);
         return true;
     }
     if (startswith(head, "p") || startswith(head, "gpio")) {
@@ -315,12 +343,13 @@ bool parse_adc_channel(const std::string &target, const std::string &chip, int &
             return false;
         }
         int pin = (int)pin_ll;
-        std::map<int, int> ch_pins = adc_channel_pins(chip);
+        bool known;
+        std::map<int, int> ch_pins = adc_pin_map(chip, known);
         int found_ch = -1;
         for (std::map<int, int>::const_iterator it = ch_pins.begin(); it != ch_pins.end(); ++it)
             if (it->second == pin)
                 found_ch = it->first;
-        if (found_ch < 0)
+        if (found_ch < 0 && !known)
             found_ch = adc_fallback_pin_to_channel(pin);
         if (found_ch < 0) {
             if (err) *err = strf("GPIO P%d is not an ADC input pad", pin);
@@ -1229,8 +1258,34 @@ int periph_selftests()
         int ch = -1, val = -1;
         PER_CHECK(parse_adc_channel("3", "", ch) && ch == 3, "parse_adc_channel('3')");
         PER_CHECK(parse_adc_channel("ch5", "", ch) && ch == 5, "parse_adc_channel('ch5')");
-        PER_CHECK(parse_adc_channel("P26", "BK7231T", ch) && ch == 1, "parse_adc_channel('P26', BK7231T)");
-        PER_CHECK(parse_adc_channel("P26", "BK7238", ch) && ch == 4, "parse_adc_channel('P26', BK7238)");
+        const int pins_t[] = {4, 5, 23, 2, 3, 12, 13};
+        const int pins_n[] = {26, 24, 23, 28, 22, 21, 13};
+        const int pins_38[] = {26, 24, 20, 28, 1, 10};
+        const struct { const char *chip; const int *pins; int count, temp; } cases[] = {
+            {"BK7231", pins_t, 7, 7}, {"BK7231T", pins_t, 7, 7}, {"BK7231U", pins_t, 7, 7},
+            {"BK7231N", pins_n, 7, 7}, {"BK7231M", pins_n, 7, 7}, {"BL2028N", pins_n, 7, 7},
+            {"BK7238", pins_38, 6, 7}, {"BK7252", pins_t, 7, 8}, {"BK7252N", pins_t, 7, 9}
+        };
+        for (size_t k = 0; k < sizeof(cases) / sizeof(cases[0]); ++k) {
+            const char *chip = cases[k].chip;
+            StrList choices = adc_channel_choices(chip);
+            PER_CHECK(parse_adc_channel("temp", chip, ch) && ch == cases[k].temp, "TEMP channel");
+            PER_CHECK(contains(choices.back(), "TEMP") && parse_adc_channel(choices.back(), chip, ch)
+                          && ch == cases[k].temp, "TEMP menu entry");
+            for (int i = 1; i <= cases[k].count; ++i) {
+                std::string pin = strf("P%d", cases[k].pins[i - 1]);
+                PER_CHECK(parse_adc_channel(pin, chip, ch) && ch == i, "ADC pin mapping");
+                PER_CHECK(contains(adc_channel_label(i, chip), pin) && contains(choices[i], pin)
+                              && parse_adc_channel(choices[i], chip, ch) && ch == i, "ADC label and menu");
+            }
+            for (int pin = 0; pin < 40; ++pin) {
+                bool valid = false;
+                for (int i = 0; i < cases[k].count; ++i)
+                    valid |= cases[k].pins[i] == pin;
+                PER_CHECK(parse_adc_channel(strf("GPIO%d", pin), chip, ch) == valid, "ADC GPIO aliases");
+            }
+        }
+        PER_CHECK(parse_adc_channel("P4", "", ch) && ch == 1, "generic ADC fallback");
         PER_CHECK(parse_adc_spec("3:512", "", ch, val) && ch == 3 && val == 512, "parse_adc_spec('3:512')");
         PER_CHECK(parse_adc_spec("P23:1.65V", "BK7231T", ch, val) && ch == 3 && val == 512,
                   "parse_adc_spec('P23:1.65V')");
@@ -1262,8 +1317,8 @@ int periph_selftests()
         emu_t.setup();
         PER_CHECK(emu_t.get_adc_input(1) == 700 && emu_t.get_adc_input(3) == 512, "get_adc_input(1, 3)");
         PER_CHECK(emu_t.get_adc_input(2) == DEFAULT_ADC_RAW, "get_adc_input(2) default");
-        emu_t.set_adc_input("P24", 888);
-        PER_CHECK(emu_t.get_adc_input(2) == 888, "set_adc_input('P24', 888)");
+        emu_t.set_adc_input("P5", 888);
+        PER_CHECK(emu_t.get_adc_input(2) == 888, "set_adc_input('P5', 888)");
         emu_t.mmio_write(0x00802C00, 4, 0x01 | 0x04 | (3u << 3) | 0x40);
         PER_CHECK(emu_t.state.saradc_channel == 3 && emu_t.state.saradc_last_raw == 512
                       && emu_t.state.saradc_pending == 32,
@@ -1288,11 +1343,53 @@ int periph_selftests()
         BekenEmulator emu_38(Bytes(0x1000, (char)0xFF), Bytes(), Bytes(64, '\0'),
                              opts_38, cid_38, 0, find_chip("BK7238"));
         emu_38.setup();
+        /* Background temperature conversion must release the ADC for GPIO reads. */
+        emu_38.mmio_write(0x00802C08, 4, 7);
+        emu_38.mmio_write(0x00802C0C, 4, 0x00004008);
+        emu_38.mmio_read(0x00802C0C, 4);
+        PER_CHECK(!(emu_38.memory().phys_read(0x00802C0C, 4) & (1u << 30)), "BK7238 TEMP FIFO ready");
+        emu_38.mmio_read(0x00802C10, 4);
+        PER_CHECK(emu_38.memory().phys_read(0x00802C10, 4) == DEFAULT_ADC_RAW, "BK7238 default TEMP");
+        emu_38.mmio_write(0x00802C0C, 4, 0);
+        PER_CHECK(emu_38.state.saradc_pending == 0, "BK7238 TEMP stop clears pending samples");
+        emu_38.set_adc_input(7, 264);
+        emu_38.mmio_write(0x00802C0C, 4, 0x00004008);
+        emu_38.mmio_read(0x00802C10, 4);
+        PER_CHECK(emu_38.memory().phys_read(0x00802C10, 4) == 264u, "BK7238 TEMP override");
+        emu_38.mmio_write(0x00802C0C, 4, 0);
         emu_38.mmio_write(0x00802C08, 4, 4);
         emu_38.mmio_write(0x00802C0C, 4, 0x00004008);
         PER_CHECK(emu_38.state.saradc_channel == 4, "BK7238 SARADC channel == 4");
         emu_38.mmio_read(0x00802C10, 4);
         PER_CHECK(emu_38.memory().phys_read(0x00802C10, 4) == 640u, "BK7238 SARADC sample == 640");
+    }
+    {
+        BuildOptions opts;
+        opts.only_uart = true;
+        opts.chip = "BK7252N";
+        ChipId id;
+        chip_family(opts.chip, id);
+        BekenEmulator emu(Bytes(0x1000, (char)0xFF), Bytes(), Bytes(64, '\0'),
+                          opts, id, 0, find_chip(opts.chip));
+        emu.setup();
+        const int channels[] = {9, 7, 3, 8};
+        for (int i = 0; i < 4; ++i) {
+            int ch = channels[i];
+            emu.mmio_write(0x00802C08, 4, ch);
+            emu.mmio_write(0x00802C0C, 4, 0x4008);
+            PER_CHECK(emu.state.saradc_pending == (ch == 8 ? 0 : 32), "BK7252N default FIFO");
+            if (ch != 8) {
+                emu.mmio_read(0x00802C10, 4);
+                PER_CHECK(emu.memory().phys_read(0x00802C10, 4) == DEFAULT_ADC_RAW, "BK7252N default data");
+            }
+            emu.mmio_write(0x00802C0C, 4, 0);
+            PER_CHECK(emu.state.saradc_pending == 0, "BK7252N stop");
+            emu.set_adc_input(ch, 260 + ch);
+            emu.mmio_write(0x00802C0C, 4, 0x4008);
+            emu.mmio_read(0x00802C10, 4);
+            PER_CHECK(emu.memory().phys_read(0x00802C10, 4) == (u32)(260 + ch), "BK7252N override");
+            emu.mmio_write(0x00802C0C, 4, 0);
+        }
     }
 
     return checks;

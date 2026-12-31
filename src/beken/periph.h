@@ -26,6 +26,7 @@ std::string mode_name(u32 value);
 
 /* SARADC channel <-> GPIO pad mapping & decoding */
 std::map<int, int> adc_channel_pins(const std::string &chip = "");
+StrList adc_channel_choices(const std::string &chip);
 std::string adc_channel_label(int channel, const std::string &chip = "");
 bool parse_adc_channel(const std::string &target, const std::string &chip, int &out, std::string *err = 0);
 bool parse_adc_spec(const std::string &spec, const std::string &chip, int &ch, int &val, std::string *err = 0);
